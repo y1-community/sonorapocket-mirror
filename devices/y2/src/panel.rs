@@ -7,6 +7,8 @@ use sonora_runtime::device::Panel;
 use sonora_runtime::panel::SysfsPanel;
 use sonora_ui::app::Power;
 
+use crate::stall;
+
 pub const BATTERY: &str = "BAT0";
 const KERNEL: SysfsPanel = SysfsPanel { backlight: "y2-backlight", battery: BATTERY };
 /// The charger's own account of itself, a line of `name=number` pairs for
@@ -28,12 +30,24 @@ impl Panel for Y2Panel {
     fn battery(&self) -> Option<f32> {
         let text = std::fs::read_to_string(POWER_RECORD).ok()?;
         let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-        let percent = value.get("battery")?.get("percent")?.as_f64()?;
-        Some((percent / 100.0).clamp(0.0, 1.0) as f32)
+        let battery = value.get("battery")?;
+        let number = |name: &str| battery.get(name).and_then(|v| v.as_f64()).map(|v| v as f32);
+        let shown = number("percent")?;
+        let percent = match number("filtered_voltage_uv").or(number("voltage_uv")) {
+            Some(uv) => {
+                let status = battery.get("status").and_then(|v| v.as_str()).unwrap_or_default();
+                let reading = stall::Reading { shown, estimate: number("estimate_percent").unwrap_or(shown), volts: uv / 1e6, status };
+                stall::charge(stalled(), reading)
+            }
+            None => shown,
+        };
+        Some((percent / 100.0).clamp(0.0, 1.0))
     }
 
+    /// Not while the charger has given up with the cable in: the player is
+    /// on its battery then, and shows it.
     fn charging(&self) -> bool {
-        KERNEL.charging()
+        KERNEL.charging() && !stalled()
     }
 
     fn filling(&self) -> bool {
@@ -41,8 +55,26 @@ impl Panel for Y2Panel {
     }
 
     fn power(&self) -> Option<Power> {
-        charge_power(&std::fs::read_to_string(CHARGER).ok()?)
+        charge_power(&charger()?)
     }
+
+    fn resumed(&self) -> bool {
+        stall::resumed()
+    }
+}
+
+/// The charger's account of itself; none while its driver is not running.
+pub fn charger() -> Option<String> {
+    std::fs::read_to_string(CHARGER).ok()
+}
+
+/// The charger has given up, though the cable is in (see `stall.rs`).
+pub fn stalled() -> bool {
+    charger().is_some_and(|state| stall::stalled(&state))
+}
+
+pub fn dark() -> bool {
+    KERNEL.dark()
 }
 
 /// The battery's voltage and the current into it. The charger measures the
