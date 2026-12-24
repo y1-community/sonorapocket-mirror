@@ -1,0 +1,8 @@
+/target/
+CLAUDE.local.md
+/sonora-src/
+/dist/
+/ui/styles/
+CLAUDE.md
+__pycache__/
+.env

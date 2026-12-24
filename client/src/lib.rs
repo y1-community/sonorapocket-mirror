@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The link to a Sonora backend: its WebSocket for live state, HTTP for
+//! commands and lists, and cover art decoded off the main thread.
+//!
+//! Everything arrives on one channel as `sonora_ui::model::Event`. A wake
+//! function supplied by the host is called after each event is queued, so
+//! a main loop that sleeps in `poll` can be woken.
+
+pub mod host;
+mod lrclib;
+
+use std::io::Read;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use sonora_ui::image::Image;
+use sonora_ui::model::{Event, Failure, PlaybackError, Request, State, Zone};
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::Message;
+
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(12);
+/// Some lists take the speakers most of a minute.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(65);
+const ART_TIMEOUT: Duration = Duration::from_secs(15);
+const ART_LIMIT: u64 = 12 * 1024 * 1024;
+/// The backend pings every 20 seconds; this much silence means the link
+/// is dead, as it is after the player has slept.
+const STREAM_SILENCE: Duration = Duration::from_secs(50);
+const STREAM_POLL: Duration = Duration::from_secs(2);
+const RETRY_FIRST: Duration = Duration::from_millis(500);
+const RETRY_MAX: Duration = Duration::from_secs(8);
+const FETCH_THREADS: usize = 3;
+/// Pictures come on threads of their own, so a list page never waits
+/// behind a row of covers.
+const ART_THREADS: usize = 4;
+/// Thumbnails already decoded, kept for when a row comes back into view.
+const ART_KEPT: usize = 160;
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+pub struct Client {
+    commands: Sender<Request>,
+    fetches: Sender<Request>,
+    arts: Sender<Request>,
+    lyrics: Sender<(u64, sonora_ui::lyrics::Song)>,
+    pub events: Receiver<Event>,
+    kick: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct Out {
+    events: Sender<Event>,
+    wake: Wake,
+}
+
+impl Out {
+    fn send(&self, event: Event) {
+        if self.events.send(event).is_ok() {
+            (self.wake)();
+        }
+    }
+}
+
+impl Client {
+    /// Start talking to the backend at `base`, such as
+    /// `http://127.0.0.1:50205`.
+    pub fn start(base: &str, wake: impl Fn() + Send + Sync + 'static) -> Client {
+        let base = base.trim_end_matches('/').to_owned();
+        let (events, inbox) = channel();
+        let out = Out { events, wake: Arc::new(wake) };
+        let kick = Arc::new(AtomicBool::new(false));
+
+        let (commands, command_queue) = channel::<Request>();
+        {
+            let (base, out) = (base.clone(), out.clone());
+            thread::spawn(move || run_commands(&base, command_queue, out));
+        }
+
+        let (fetches, fetch_queue) = channel::<Request>();
+        let fetch_queue = Arc::new(Mutex::new(fetch_queue));
+        for _ in 0..FETCH_THREADS {
+            let (base, out, queue) = (base.clone(), out.clone(), fetch_queue.clone());
+            thread::spawn(move || loop {
+                let request = match queue.lock().unwrap().recv() {
+                    Ok(request) => request,
+                    Err(_) => return,
+                };
+                run_fetch(&base, request, &out);
+            });
+        }
+
+        let (arts, art_queue) = channel::<Request>();
+        let art_queue = Arc::new(Mutex::new(art_queue));
+        let kept: Arc<Mutex<Vec<(String, Arc<Image>)>>> = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..ART_THREADS {
+            let (base, out, queue, kept) = (base.clone(), out.clone(), art_queue.clone(), kept.clone());
+            thread::spawn(move || loop {
+                let request = match queue.lock().unwrap().recv() {
+                    Ok(request) => request,
+                    Err(_) => return,
+                };
+                if let Request::Art { id, path, size } = request {
+                    let image = art(&base, &path, size, &kept);
+                    out.send(Event::Art { id, image });
+                }
+            });
+        }
+
+        {
+            let (base, out, kick) = (base.clone(), out.clone(), kick.clone());
+            thread::spawn(move || run_stream(&base, out, kick));
+        }
+
+        let (lyrics, lyrics_queue) = channel();
+        {
+            let out = out.clone();
+            thread::spawn(move || {
+                lrclib::run(lyrics_queue, |token, answer| out.send(Event::Reply { token, result: Ok(sonora_ui::lyrics::encode(&answer)) }))
+            });
+        }
+
+        Client { commands, fetches, arts, lyrics, events: inbox, kick }
+    }
+
+    pub fn send(&self, request: Request) {
+        let _ = match request {
+            Request::Post { .. } | Request::Delete { .. } | Request::Put { .. } => self.commands.send(request),
+            Request::Get { .. } | Request::PostFor { .. } | Request::PutFor { .. } | Request::DeleteFor { .. } => self.fetches.send(request),
+            Request::Art { .. } => self.arts.send(request),
+            Request::Lyrics { token, song } => {
+                let _ = self.lyrics.send((token, song));
+                Ok(())
+            }
+        };
+    }
+
+    /// Drop the event stream and connect again at once. Call after the
+    /// machine wakes from sleep, when the old connection is dead but has
+    /// not noticed.
+    pub fn reconnect(&self) {
+        self.kick.store(true, Ordering::Relaxed);
+    }
+}
+
+fn agent(timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).timeout(timeout).build()
+}
+
+/// What the backend said of a failed request to `path`.
+fn failure(path: &str, error: ureq::Error) -> Failure {
+    match error {
+        ureq::Error::Status(code, response) => Failure::answer(path, code, &response.into_string().unwrap_or_default()),
+        ureq::Error::Transport(transport) => Failure::unreached(path, &transport.to_string()),
+    }
+}
+
+/// A short reason for a failed request, from the backend's own words
+/// where it gave any.
+fn reason(error: ureq::Error) -> String {
+    failure("", error).message
+}
+
+/// The answer to a request whose answer is wanted, as `Event::Reply`. A
+/// failure is told whole first, as `Event::Failed`, and then its words.
+fn answer(out: &Out, token: u64, path: &str, body: &str, sent: Result<ureq::Response, ureq::Error>) {
+    let result = match sent {
+        Ok(response) => response.into_string().map_err(|e| e.to_string()),
+        Err(error) => {
+            let failed = Failure { token: Some(token), ..failure(path, error).with_body(body) };
+            let words = failed.message.clone();
+            out.send(Event::Failed(failed));
+            Err(words)
+        }
+    };
+    out.send(Event::Reply { token, result });
+}
+
+fn run_commands(base: &str, queue: Receiver<Request>, out: Out) {
+    let agent = agent(COMMAND_TIMEOUT);
+    let mut waiting: Vec<Request> = Vec::new();
+    loop {
+        if waiting.is_empty() {
+            match queue.recv() {
+                Ok(request) => waiting.push(request),
+                Err(_) => return,
+            }
+        }
+        waiting.extend(queue.try_iter());
+        // Of several volume levels for one room, only the last matters.
+        let mut i = 0;
+        while i < waiting.len() {
+            let superseded = match &waiting[i] {
+                Request::Post { path, .. } if path.ends_with("/volume") => {
+                    waiting[i + 1..].iter().any(|later| matches!(later, Request::Post { path: p, .. } if p == path))
+                }
+                _ => false,
+            };
+            if superseded {
+                waiting.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        let (path, body, result) = match waiting.remove(0) {
+            Request::Post { path, body } => {
+                let request = agent.post(&format!("{base}{path}"));
+                let result = if body.is_empty() { request.call() } else { request.set("Content-Type", "application/json").send_string(&body) };
+                (path, body, result)
+            }
+            Request::Delete { path } => {
+                let result = agent.delete(&format!("{base}{path}")).call();
+                (path, String::new(), result)
+            }
+            Request::Put { path, body } => {
+                let result = agent.put(&format!("{base}{path}")).set("Content-Type", "application/json").send_string(&body);
+                (path, body, result)
+            }
+            _ => continue,
+        };
+        if let Err(error) = result {
+            out.send(Event::Failed(failure(&path, error).with_body(&body)));
+        }
+    }
+}
+
+fn run_fetch(base: &str, request: Request, out: &Out) {
+    match request {
+        Request::Get { token, path } => {
+            let result = agent(FETCH_TIMEOUT)
+                .get(&format!("{base}{path}"))
+                .call()
+                .map_err(reason)
+                .and_then(|response| response.into_string().map_err(|e| e.to_string()));
+            out.send(Event::Reply { token, result });
+        }
+        Request::DeleteFor { token, path, body } => {
+            let sent = agent(COMMAND_TIMEOUT).delete(&format!("{base}{path}")).set("Content-Type", "application/json").send_string(&body);
+            answer(out, token, &path, &body, sent);
+        }
+        Request::PostFor { token, path, body } => {
+            let request = agent(COMMAND_TIMEOUT).post(&format!("{base}{path}"));
+            let sent = if body.is_empty() { request.call() } else { request.set("Content-Type", "application/json").send_string(&body) };
+            answer(out, token, &path, &body, sent);
+        }
+        Request::PutFor { token, path, body } => {
+            let sent = agent(COMMAND_TIMEOUT).put(&format!("{base}{path}")).set("Content-Type", "application/json").send_string(&body);
+            answer(out, token, &path, &body, sent);
+        }
+        _ => {}
+    }
+}
+
+/// The picture at an `/api/art` path, `size` pixels square at most. It
+/// comes through the backend, which shrinks it to the size asked for, keeps
+/// it, and asks a service for a larger copy of a cover it names too small.
+/// A provider's picture the backend will not fetch (it fetches only the
+/// ones it knows, the playing songs' among them) is fetched from the
+/// provider, as Sonora's pages fetch it in the browser.
+fn art(base: &str, path: &str, size: u32, kept: &Mutex<Vec<(String, Arc<Image>)>>) -> Option<Image> {
+    let key = format!("{size} {path}");
+    if let Some((_, image)) = kept.lock().unwrap().iter().find(|(k, _)| *k == key) {
+        return Some(Image { w: image.w, h: image.h, rgba: image.rgba.clone() });
+    }
+    // A speaker's own picture stands on the page as it is, and a rating
+    // button's is all in what of it is clear; a cover is drawn opaque.
+    let opaque = !(path.starts_with("/api/players/") || path.starts_with("/api/products/") || path.starts_with("/api/services/logo/") || path.ends_with(sonora_ui::app::STENCIL));
+    let image = match provider_url(path) {
+        Some(url) => fetch_art(&format!("{base}{path}"), size, opaque).or_else(|| fetch_art(&url, size, opaque)),
+        None => fetch_art(&format!("{base}{path}"), size, opaque),
+    }?;
+    let mut kept = kept.lock().unwrap();
+    kept.push((key, Arc::new(Image { w: image.w, h: image.h, rgba: image.rgba.clone() })));
+    if kept.len() > ART_KEPT {
+        kept.remove(0);
+    }
+    Some(image)
+}
+
+/// The provider's address in an `/api/art?u=...` path, when it is a
+/// provider's and not a speaker's (port 1400) or the backend's own.
+fn provider_url(path: &str) -> Option<String> {
+    let query = path.strip_prefix("/api/art?")?;
+    let u = query.split('&').find_map(|pair| pair.strip_prefix("u="))?;
+    let url = percent_decode(u)?;
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?']).next().unwrap_or("");
+    (!host.ends_with(":1400") && !host.is_empty()).then_some(url)
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                out.push(u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn fetch_art(url: &str, size: u32, opaque: bool) -> Option<Image> {
+    let started = Instant::now();
+    let response = match agent(ART_TIMEOUT).get(url).call() {
+        Ok(response) => response,
+        Err(error) => {
+            log(&format!("art not fetched after {:.1} s: {}", started.elapsed().as_secs_f32(), reason(error)));
+            return None;
+        }
+    };
+    let mut bytes = Vec::new();
+    response.into_reader().take(ART_LIMIT).read_to_end(&mut bytes).ok()?;
+    let fetched = started.elapsed().as_secs_f32();
+    let image = decode_art(&bytes, size, opaque);
+    if image.is_none() {
+        log(&format!("art not decoded: {} bytes", bytes.len()));
+    } else {
+        log(&format!("art in {:.2} s ({fetched:.2} s fetching, {} KB): {}", started.elapsed().as_secs_f32(), bytes.len() / 1024, url.split('?').next().unwrap_or("")));
+    }
+    image
+}
+
+/// Say something on stderr when `SONORA_DEBUG` is set.
+fn log(message: &str) {
+    if std::env::var_os("SONORA_DEBUG").is_some() {
+        eprintln!("client: {message}");
+    }
+}
+
+/// Decode a picture and shrink it to fit a square of `size` pixels; with
+/// `opaque`, any transparency is laid over black.
+pub fn decode_art(bytes: &[u8], size: u32, opaque: bool) -> Option<Image> {
+    // A service's logo may be a drawing rather than a picture.
+    if is_svg(bytes) {
+        return draw_svg(bytes, size);
+    }
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let small = if decoded.width() > size || decoded.height() > size { decoded.thumbnail(size, size) } else { decoded };
+    let mut rgba = small.to_rgba8();
+    for pixel in rgba.pixels_mut().filter(|_| opaque) {
+        let a = pixel[3] as u32;
+        if a != 255 {
+            for c in 0..3 {
+                pixel[c] = (pixel[c] as u32 * a / 255) as u8;
+            }
+            pixel[3] = 255;
+        }
+    }
+    Some(Image { w: rgba.width(), h: rgba.height(), rgba: rgba.into_raw() })
+}
+
+fn is_svg(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(512)];
+    let text = String::from_utf8_lossy(head);
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    text.starts_with("<svg") || (text.starts_with("<?xml") && text.contains("<svg"))
+}
+
+/// An SVG drawn to fit `size` pixels a side, its shape kept, with its
+/// transparency (a logo sits on the ground).
+fn draw_svg(bytes: &[u8], size: u32) -> Option<Image> {
+    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default()).ok()?;
+    let (w, h) = (tree.size().width(), tree.size().height());
+    let scale = size as f32 / w.max(h);
+    let (pw, ph) = (((w * scale).round() as u32).max(1), ((h * scale).round() as u32).max(1));
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph)?;
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    // tiny-skia keeps its colors multiplied by their alpha; the screen wants
+    // them plain.
+    let mut rgba = pixmap.take();
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            for c in 0..3 {
+                px[c] = ((px[c] as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    Some(Image { w: pw, h: ph, rgba })
+}
+
+/// One message from the backend's event stream, as an event for the app.
+pub fn parse_message(text: &str) -> Option<Event> {
+    let mut value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let kind = value.get("type")?.as_str()?.to_owned();
+    let text_of = |value: &serde_json::Value, key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+    match kind.as_str() {
+        "snapshot" => {
+            let state: State = match serde_json::from_value(value.get_mut("data")?.take()) {
+                Ok(state) => state,
+                Err(e) => {
+                    // A snapshot that does not parse leaves the app without
+                    // its households; say why.
+                    eprintln!("snapshot not read: {e}");
+                    return None;
+                }
+            };
+            Some(Event::Snapshot(Box::new(state)))
+        }
+        "zone" => {
+            let zone: Zone = serde_json::from_value(value.get_mut("data")?.take()).ok()?;
+            Some(Event::Zone(Box::new(zone)))
+        }
+        "playbackError" => {
+            Some(Event::PlaybackError(PlaybackError {
+                room: text_of(&value, "room"),
+                title: text_of(&value, "title"),
+                service: text_of(&value, "service"),
+                host: text_of(&value, "host"),
+                status: text_of(&value, "status"),
+                service_text: text_of(&value, "service_text"),
+            }))
+        }
+        "sceneQuiet" => Some(Event::SceneQuiet {
+            key: text_of(&value, "key"),
+            name: text_of(&value, "name"),
+            over: value.get("over").and_then(|v| v.as_bool()).unwrap_or(false),
+        }),
+        "queue" | "favorites" | "playlists" | "radio" | "alarms" | "sleep" | "scenes" | "services" | "library" | "softwareUpdate" => Some(Event::Notice { kind, zone: text_of(&value, "zone") }),
+        _ => None,
+    }
+}
+
+fn run_stream(base: &str, out: Out, kick: Arc<AtomicBool>) {
+    let url = format!("{}/ws", base.replacen("http", "ws", 1));
+    let mut retry = RETRY_FIRST;
+    loop {
+        kick.store(false, Ordering::Relaxed);
+        if let Ok((mut socket, _)) = tungstenite::connect(&url) {
+            if let MaybeTlsStream::Plain(stream) = socket.get_ref() {
+                let stream: &TcpStream = stream;
+                let _ = stream.set_read_timeout(Some(STREAM_POLL));
+            }
+            out.send(Event::Online(true));
+            retry = RETRY_FIRST;
+            let mut heard = Instant::now();
+            loop {
+                if kick.load(Ordering::Relaxed) || heard.elapsed() > STREAM_SILENCE {
+                    break;
+                }
+                match socket.read() {
+                    Ok(Message::Text(text)) => {
+                        heard = Instant::now();
+                        if let Some(event) = parse_message(&text) {
+                            out.send(event);
+                        }
+                    }
+                    Ok(Message::Close(_)) => break,
+                    Ok(_) => {
+                        // A ping: the reply goes out on the next flush.
+                        heard = Instant::now();
+                        let _ = socket.flush();
+                    }
+                    Err(tungstenite::Error::Io(error)) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    Err(_) => break,
+                }
+            }
+            out.send(Event::Online(false));
+        }
+        // Wait before trying again, but not if the host just asked.
+        let until = Instant::now() + retry;
+        while Instant::now() < until && !kick.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        retry = (retry * 2).min(RETRY_MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_providers_picture_is_fetched_from_the_provider_and_a_speakers_from_the_backend() {
+        assert_eq!(provider_url("/api/art?u=https%3A%2F%2Fimages.example.com%2Fa.jpg%3Fw%3D60&s=64").as_deref(), Some("https://images.example.com/a.jpg?w=60"));
+        assert_eq!(provider_url("/api/art?u=http%3A%2F%2F10.0.0.9%3A1400%2Fgetaa%3Fs%3D1&s=64"), None);
+        assert_eq!(provider_url("/api/zones/x"), None);
+    }
+
+    #[test]
+    fn stream_messages_become_events() {
+        let zone = parse_message(r#"{"type":"zone","data":{"uuid":"RINCON_X","name":"Den","volume":7}}"#);
+        assert!(matches!(zone, Some(Event::Zone(z)) if z.name == "Den" && z.volume == 7));
+        let snapshot = parse_message(r#"{"type":"snapshot","data":{"zones":[{"uuid":"a"},{"uuid":"b"}]}}"#);
+        assert!(matches!(snapshot, Some(Event::Snapshot(s)) if s.zones.len() == 2));
+        let notice = parse_message(r#"{"type":"queue","zone":"RINCON_X"}"#);
+        assert!(matches!(notice, Some(Event::Notice { kind, zone }) if kind == "queue" && zone == "RINCON_X"));
+        let error = parse_message(r#"{"type":"playbackError","room":"Den","title":"Song","status":"ERROR_X"}"#);
+        assert!(matches!(error, Some(Event::PlaybackError(e)) if e.room == "Den" && e.title == "Song" && e.status == "ERROR_X"));
+        let scenes = parse_message(r#"{"type":"scenes"}"#);
+        assert!(matches!(scenes, Some(Event::Notice { kind, zone }) if kind == "scenes" && zone.is_empty()));
+        let quiet = parse_message(r#"{"type":"sceneQuiet","key":"sc2","name":"Evening"}"#);
+        assert!(matches!(quiet, Some(Event::SceneQuiet { key, name, over: false }) if key == "sc2" && name == "Evening"));
+        let over = parse_message(r#"{"type":"sceneQuiet","key":"sc2","over":true}"#);
+        assert!(matches!(over, Some(Event::SceneQuiet { key, over: true, .. }) if key == "sc2"));
+        for kind in ["sleep", "services", "library", "softwareUpdate"] {
+            let notice = parse_message(&format!(r#"{{"type":"{kind}","household":"Sonos_X"}}"#));
+            assert!(matches!(notice, Some(Event::Notice { kind: k, .. }) if k == kind), "{kind}");
+        }
+        assert!(parse_message(r#"{"type":"nothing we know"}"#).is_none());
+        assert!(parse_message("not json").is_none());
+    }
+
+    #[test]
+    fn art_is_decoded_shrunk_and_made_opaque() {
+        let mut png = Vec::new();
+        let picture = image::RgbaImage::from_fn(40, 20, |x, _| if x < 20 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 0]) });
+        image::DynamicImage::ImageRgba8(picture).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let art = decode_art(&png, 10, true).unwrap();
+        assert_eq!((art.w, art.h), (10, 5));
+        assert_eq!(&art.rgba[..4], &[255, 0, 0, 255]);
+        let last = &art.rgba[art.rgba.len() - 4..];
+        assert_eq!(last, &[0, 0, 0, 255]);
+        let kept = decode_art(&png, 10, false).unwrap();
+        assert_eq!(kept.rgba[kept.rgba.len() - 1], 0, "transparency is kept when asked");
+        assert!(decode_art(b"not a picture", 10, true).is_none());
+    }
+
+    #[test]
+    fn a_logo_with_a_doctype_is_drawn() {
+        // As one service's logo comes: an XML declaration and a DOCTYPE
+        // before the drawing.
+        let svg = br##"<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1 Basic//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11-basic.dtd">
+<svg version="1.1" baseProfile="basic" xmlns="http://www.w3.org/2000/svg" x="0px" y="0px" viewBox="0 0 40 40" xml:space="preserve">
+<rect fill="#242424" width="40" height="40"/>
+<polyline fill="#E5A10F" points="12,7 20,7 28,20 20,33 12,33 20,20 12,7 "/>
+</svg>
+"##;
+        let image = decode_art(svg, 32, false).expect("drawn");
+        assert_eq!((image.w, image.h), (32, 32));
+    }
+}

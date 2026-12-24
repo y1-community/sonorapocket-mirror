@@ -1,0 +1,15 @@
+[package]
+name = "sonora-sim"
+description = "The Sonora Pocket interface in a desktop window, at any player's screen size."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sonora-ui = { path = "../ui" }
+winit = "0.30"
+softbuffer = "0.4"
+png = "0.18"
+serde_json = "1"
+sonora-client = { path = "../client" }

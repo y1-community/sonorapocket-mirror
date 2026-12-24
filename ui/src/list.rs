@@ -1,0 +1,1149 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! List screens: what each kind of list is, what its rows do, and how one
+//! is drawn.
+
+use crate::draw::{DrawList, Rect};
+use crate::drum::{Drum, Mark, Row, BASELINE_SHIFT};
+use crate::image::{ImageId, Images};
+use crate::model::Item;
+use crate::style::Style;
+use crate::text::{Fonts, TextStyle};
+
+/// A list CR300 lets be edited.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LibList {
+    Favorites,
+    Playlists,
+    /// Radio stations or shows kept.
+    Radio,
+    /// The songs of one playlist, by its id.
+    Playlist(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LibDo {
+    Rename,
+    Delete,
+    Remove,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    /// Every room of the group in hand at its own volume.
+    Mixer,
+    /// Lock Controller: what it does, and the row that does it.
+    LockPage,
+    Rooms,
+    /// What can be done from Now Playing.
+    NowMenu,
+    Queue,
+    /// What can be done with one queue track.
+    QueueRow(u32),
+    /// What to do with a row of a list being edited: the list, and the
+    /// row's place in it from 1.
+    LibRow(LibList, usize),
+    /// Asked before a row of a list being edited is deleted.
+    LibDelete(LibList, usize),
+    Music,
+    Favorites,
+    Playlists,
+    SavedRadio,
+    LibraryRoot,
+    Browse(String),
+    Services,
+    Service { sid: i64, item: String },
+    /// How to play one item.
+    ItemMenu,
+    LineIn,
+    Grouping,
+    Settings,
+    /// The four kinds of style.
+    Styles,
+    /// One kind's styles: dark, light, dark in motion, light in motion.
+    StyleGroup(u8),
+    /// The words of what plays.
+    Lyrics,
+    /// Sonora's scenes, what can be done with one, and the question
+    /// before one is deleted.
+    /// The rooms whose settings can be opened: every room, or those of
+    /// the group in hand.
+    RoomList(bool),
+    /// One room's settings, its sound, and the pages they open.
+    RoomSetup(String),
+    RoomEq(String),
+    RoomChoice(String, RoomField),
+    /// The colors a speaker's model came in, for one that does not say.
+    PlayerColor(String),
+    RoomNames(String),
+    RoomIcons(String),
+    RoomPair(String),
+    RoomPairAsk(String, String),
+    RoomSeparateAsk(String),
+    RoomResetAsk(String),
+    /// The question before a speaker update: a system's every speaker, or
+    /// one (household, player uuid).
+    SpeakerUpdateAsk(String, String),
+    /// Manage Music Sources: the systems to choose from, then a system's
+    /// services (by household id), and what can be done with one (by
+    /// service id and account).
+    SourceSystems,
+    /// How a library folder's songs are ordered, a choice.
+    FolderSorts,
+    /// Saving the queue: under a new name or over a playlist; the
+    /// playlists; the question before one is saved over (its id, title).
+    SaveQueueHow,
+    SaveQueueOver,
+    SaveQueueAsk(String, String),
+    /// The scene editor, and its pages for a group (by its place): the
+    /// system, the rooms, their tone (a room's by its id), the music and
+    /// where it comes from, shuffle and repeat, start delay, play duration.
+    SceneEdit,
+    SceneSystem(usize),
+    SceneRooms(usize),
+    SceneTones(usize),
+    SceneTone(usize, String),
+    SceneMusicKind(usize),
+    SceneMusic(usize),
+    SceneSource(usize),
+    SceneMode(usize),
+    SceneDelay(usize),
+    SceneSleep(usize),
+    /// Doom: the data file asked for, or the game not on this player.
+    Doom,
+    /// Whether to leave the game.
+    DoomLeave,
+    /// The player itself cannot do what was asked: why.
+    LocalRefused(String),
+    /// What the speakers said when they refused something, over the page
+    /// it was asked from, with an OK that puts it away.
+    Said(String),
+    /// The player's FM tuner: its stations, or the words asking for the
+    /// headphones that are its antenna.
+    FmRadio,
+    /// The whole FM band, a row to each step of it: the tuner follows
+    /// the wheel.
+    FmTune,
+    /// When the screen goes dark, and when the player sleeps.
+    PowerSettings,
+    /// How long the screen stays lit, a choice.
+    DisplaySleepChoices(bool),
+    /// That and `KeepNowChoices` are each chosen apart for a player on its
+    /// own and one plugged in (`true`), a row to each on these pages.
+    DisplaySleepPair,
+    KeepNowPair,
+    /// Off, Light or Strong for the tick on each button press.
+    HapticsChoices,
+    /// How long Now Playing stays on, dimmed, past the time the screen
+    /// would go dark.
+    KeepNowChoices(bool),
+    /// How long after the screen goes dark the player itself sleeps.
+    DeviceSleepChoices,
+    /// Which of the controller's sounds are made, and how loud.
+    SoundsPage,
+    /// What every service found for these words.
+    SearchAll(String),
+    /// The controller's own settings, the advanced ones, and the question
+    /// before it turns off (false) or restarts (true).
+    Controller,
+    ControllerAdvanced,
+    /// The Sonos account: what signing in is for, who is signed in, and
+    /// signing in or out.
+    Account,
+    PowerAsk(bool),
+    /// What the held power key asks: turn the player off, or restart it.
+    PowerMenu,
+    /// What the app is, and what one speaker says of itself (its uuid).
+    AboutPlayer(String),
+    /// A system's date and time (by household id), and its choices: the
+    /// zone, the formats, and a date or time set by hand (year, month).
+    TimeSystems,
+    SysTime(String),
+    SysZones(String),
+    SysDateFormat(String),
+    SysTimeFormat(String),
+    /// A system's music library: its settings, its shares, and the
+    /// questions and choices they open (by household id).
+    Library(String),
+    Shares(String),
+    ShareHow(String),
+    ShareAdded(String),
+    ShareRemoveAsk(String, String),
+    ScanAsk(String),
+    Compilations(String),
+    Sources(String),
+    ServicesMenu(String),
+    MyServices(String),
+    AvailableServices(String),
+    ServiceMenu(String, i64, String),
+    ServiceRemove(String, i64, String),
+    /// Adding a service, or signing one in again (household, service,
+    /// account, again).
+    ServiceLink(String, i64, String, bool),
+    /// The clock, the sleep timer and the alarms, in one place.
+    /// Alarms & Timers: from Settings (true) it lists the sleep timer of
+    /// every room that has one; from Now Playing, the room in hand's.
+    AlarmsTimers(bool),
+    Scenes,
+    SceneMenu(String),
+    SceneDelete(String),
+    /// Whether to end a scene whose rooms have all gone quiet.
+    SceneQuiet,
+    /// Info & Options for an item, or for what plays when it has none.
+    Info,
+    /// The prose behind a service's text row (About this Book).
+    InfoText { sid: i64, item: String, kind: String },
+    /// The Sonos playlists, to add the item in Info & Options to one.
+    PlaylistPick,
+    /// How to move local radio: a ZIP code, or a city picked.
+    LocationHow,
+    /// A level of TuneIn's tree of places (by its id), to pick a city in.
+    PickCity(String),
+    /// The account's own playlists on a service (by its id), to add the
+    /// song in Info & Options to one.
+    ServicePlaylists(i64),
+    /// An alarm being made or changed, and its pages.
+    AlarmEdit,
+    AlarmAdvanced,
+    AlarmRoom,
+    AlarmFrequency,
+    AlarmLength,
+    AlarmMusic,
+    AlarmUseMusic,
+    AlarmDelete,
+    AlarmLeave,
+    /// What to search a source by; `None` is the music library.
+    SearchBy(Option<i64>),
+    /// What a search found.
+    SearchResults { sid: Option<i64>, category: String, term: String },
+    /// Asks before the queue is emptied.
+    ConfirmClear,
+    /// Asks before the last room is unticked, which stops the music.
+    ConfirmStop,
+    /// Asks before an album or playlist replaces a queue that was edited.
+    QueueEdited,
+    Languages,
+    TimeZones,
+    Sleep,
+    Alarms,
+    Wifi,
+    Updates,
+    /// A new version found: install it now or not.
+    UpdateOffer,
+    /// What the version found changes, a page of words.
+    UpdateChanges,
+    /// The Wi-Fi connection in detail.
+    WifiStatus,
+    /// What can be done with a saved network: join it, change its
+    /// password, forget it.
+    NetworkMenu(String),
+    /// Asks before forgetting a saved network.
+    ForgetNetworkAsk(String),
+    /// Bluetooth: on or off, its devices, and a search for more.
+    Bluetooth,
+    /// Where the player's own sound goes.
+    Output,
+    /// A paired Bluetooth device, by address.
+    BtDevice(String),
+    /// Asks before a Bluetooth device is forgotten.
+    BtForgetAsk(String),
+    /// A pairing's code, to accept or not.
+    BtPairAsk,
+    /// A service being removed: how it is going.
+    ServiceRemoving,
+    About,
+    /// About Sonora: the logo, the version, the license and where the
+    /// source is.
+    AboutSonora,
+    /// The third-party notices and the app's license, a page of words.
+    Licenses,
+}
+
+impl Kind {
+    /// True for pages that only show facts, with nothing to choose: drawn
+    /// as a plain table, with no arc.
+    pub fn plain(&self) -> bool {
+        matches!(self, Kind::WifiStatus | Kind::AboutPlayer(_))
+    }
+
+    /// True for lists whose rows come from the backend.
+    pub fn fetched(&self) -> bool {
+        matches!(
+            self,
+            Kind::Queue | Kind::Favorites | Kind::Playlists | Kind::SavedRadio | Kind::Browse(_) | Kind::Services | Kind::Service { .. } | Kind::Alarms | Kind::SearchResults { .. } | Kind::PlaylistPick | Kind::ServicePlaylists(_) | Kind::PickCity(_) | Kind::Scenes | Kind::MyServices(_) | Kind::AvailableServices(_)
+        ) || matches!(self, Kind::SearchBy(Some(_)))
+    }
+}
+
+/// A room setting chosen from a list of values.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RoomField {
+    AutoplayRoom,
+    SpeechLevel,
+    LineInLevel,
+    /// One of the speakers' own levels or choices, by the speakers' name.
+    Eq(&'static str),
+}
+
+/// A change to the scene being edited; a group by its place, a room by
+/// its id.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SceneChange {
+    Name,
+    System(usize, String),
+    ToggleRoom(usize, String),
+    KeepLevels(usize),
+    /// "keep", "favorite", "playlist", "tv", "line_in" or "silence".
+    PlayKind(usize, String),
+    /// The music chosen, by its place in the list offered.
+    PlayItem(usize, usize),
+    Source(usize, String),
+    /// A play mode, or empty to leave it as it is.
+    Mode(usize, String),
+    /// Minutes, or 0 for none.
+    Delay(usize, i64),
+    Sleep(usize, i64),
+    Loudness(usize, String),
+    NightMode(usize, String),
+    Speech(usize, String),
+    RemoveGroup(usize),
+    AddGroup,
+    PauseOthers,
+}
+
+/// A number set on a slider, and where it goes once kept.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Slide {
+    /// The controller's sounds, 1 to 10.
+    SoundVolume,
+    /// The screen, 1 to 10.
+    Brightness,
+    /// A room's bass, treble or balance (the backend's field).
+    Tone(String, &'static str),
+    /// A number among a room's settings (line_in_level, autoplay_volume).
+    Setting(String, &'static str),
+    /// One of a room's EQ levels, by the speakers' name.
+    Eq(String, &'static str),
+    /// The alarm being edited.
+    AlarmVolume,
+    /// The place in the song playing in the room in hand, in seconds.
+    Seek,
+    /// A room's volume, or with `true` its group's.
+    Volume(String, bool),
+    /// A room's volume, bass or treble in the scene being edited.
+    SceneLevel(usize, String, &'static str),
+}
+
+/// A row of Info & Options.
+#[derive(Clone, Debug, PartialEq)]
+pub enum InfoAct {
+    AddFavorite,
+    RemoveFavorite(String),
+    AddMyStation,
+    RemoveMyStation(String),
+    /// Save the show on air to TuneIn's My Radio Shows.
+    AddMyShow,
+    StartRadio,
+    /// A service's own favorite row: add or remove, and its label.
+    ServiceFavorite(bool, String),
+    /// A service's own action: its URL, and what to say after.
+    Link { url: String, success: String, failure: String },
+}
+
+/// One change to the alarm being edited.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlarmChange {
+    Enabled,
+    Linked,
+    Shuffle,
+    /// Whether the clock comes up here when the alarm sounds.
+    ShowClock,
+    Room(String),
+    /// On the frequency page's copy.
+    Day(u8),
+    Once,
+    /// The time, "HH:MM", from the picker.
+    Time(String),
+    Volume(i32),
+    /// None is no limit.
+    Length(Option<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    Now,
+    Next,
+    AtEnd,
+    Replace,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    None,
+    /// Agree to lyrics being looked up.
+    LyricsAgree,
+    /// Take the song to a moment, in seconds.
+    SeekTo(f32),
+    /// Make these of the controller's sounds ("on", "keyboard", "off").
+    SetSounds(String),
+    /// Show the library's Contributing Artists, or not.
+    ToggleContributing,
+    /// Order a library folder's songs so ("songName", "songNumber", "fileName").
+    FolderSort(String),
+    /// Type a new name for the queue saved as a playlist.
+    SaveQueueNew,
+    /// Save the queue over this playlist (its id, its title).
+    SaveQueueOver(String, String),
+    /// Open the scene editor on a scene (by id), or on a new one.
+    SceneOpen(Option<String>),
+    /// Change the scene being edited.
+    SceneForm(SceneChange),
+    /// Try the scene being edited, end the try, save it.
+    SceneTry,
+    SceneEndTry,
+    SceneSave,
+    /// Open Doom.
+    DoomOpen,
+    /// Have the backend fetch Doom's data file.
+    DoomFetch,
+    /// The leave question answered: leave, or play on.
+    DoomLeave(bool),
+    /// Set a number with the wheel on a slider of its own.
+    Slide(Slide),
+    /// Put the screen to sleep after this many seconds.
+    DisplaySleepSet(u32, bool),
+    HapticsSet(String),
+    KeepNowSet(u32, bool),
+    DeviceSleepSet(u32),
+    /// Go back without doing anything.
+    Cancel,
+    /// Take control of the group this room leads.
+    Room(String),
+    Open(Kind, String),
+    /// A row of a browse list; the service id if it came from a service.
+    Item(Box<Item>, Option<i64>),
+    Play(Box<Item>, How),
+    /// Play from Here: the album or playlist `page` replaces the queue and
+    /// plays from `song`, its `number`th track (from 1). `force` goes ahead
+    /// over a queue that was edited.
+    PlayFrom { page: Box<Item>, number: usize, song: Box<Item>, force: bool },
+    Jump(u32),
+    RemoveTrack(u32),
+    ClearQueue,
+    /// Every room of the household into this group.
+    PartyMode,
+    /// The whole album or playlist the page shows: its ways to play.
+    Whole,
+    /// Move queue row n to before row m.
+    MoveTrack(u32, u32),
+    /// Set a scene, end one that is on (by its key), or delete one.
+    SceneApply(String),
+    /// Change a room's settings (`settings`) or its tone (`tone`), with
+    /// this body; `back` closes the page it was chosen from.
+    RoomPatch { uuid: String, verb: &'static str, body: String, back: bool },
+    /// Type a new name for the room, or for its line-in.
+    RoomType(String, bool),
+    PairRooms(String, String),
+    SeparateRooms(String),
+    /// Start a speaker update: a system's, or one speaker's.
+    StartSpeakerUpdate(String, String),
+    /// Ask the service for a sign-in link, or remove an account (from
+    /// Sonora, from the system).
+    StartLink,
+    /// Type words to search every service with.
+    SearchAllServices,
+    /// Change a system's time settings with this body (its fields after
+    /// the zone), then close this many pages.
+    TimePatch { household: String, body: String, back: u8 },
+    /// Change the music library's settings with this body (its fields
+    /// after the zone); `back` closes the page it was chosen from.
+    LibraryPatch { household: String, body: String, back: u8 },
+    /// Type the location of a new share.
+    TypeShare(String),
+    RemoveService { household: String, sid: i64, account: String, sonora: bool, sonos: bool },
+    /// Show the clock across the screen.
+    OpenClock,
+    SceneEnd(String),
+    SceneRemove(String),
+    /// End the scene whose rooms have all gone quiet (true), or leave it on.
+    SceneQuietEnd(bool),
+    /// Info & Options for this item, or for what plays.
+    OpenInfo(Option<Box<Item>>),
+    InfoDo(InfoAct),
+    /// Add the Info item to this Sonos playlist (id, title).
+    AddToPlaylist(String, String),
+    /// Add the Info song to this playlist of the service's (id, title).
+    AddToServicePlaylist(String, String),
+    /// Name a new playlist, Sonos' or the service's, and add the Info item
+    /// to it.
+    NewPlaylist,
+    /// Open an alarm to change it, or a new one.
+    EditAlarm(Option<String>),
+    AlarmSet(AlarmChange),
+    /// Open the frequency page on a copy of the days.
+    AlarmFrequency,
+    AlarmFrequencyDone,
+    AlarmSave,
+    AlarmDelete,
+    AlarmDiscard,
+    /// The music asked about becomes the alarm's.
+    AlarmUseMusic,
+    /// Type the words to search this source's category for.
+    SearchIn { sid: Option<i64>, category: String, label: String },
+    /// Ask for a name and save the queue as a playlist.
+    SaveQueue,
+    /// Stop the music in the room in hand.
+    StopRoom,
+    /// Stop or pause the alarm sounding in this room.
+    StopAlarm(String),
+    ToggleMember(String),
+    Shuffle,
+    Repeat,
+    Crossfade,
+    /// Back to Now Playing from its list.
+    ToNow,
+    /// Open a service as one of its accounts.
+    OpenService { sid: i64, account: String, title: String },
+    /// A row of one system's sources in a Music menu that lists every
+    /// system's: what it does, with that system's speakers to read through.
+    InSystem(String, Box<Action>),
+    /// Every room of the group at its own volume, or the room's alone.
+    Mixer,
+    /// Mute a room, or with `group` its whole group, or unmute it.
+    Mute { uuid: String, group: bool, muted: bool },
+    /// Press the service's rating button `n` for the song that plays.
+    Rate(usize),
+    /// A soundbar's Night Sound or Speech Enhancement (its EQ key).
+    TvToggle(&'static str),
+    /// The queue's Edit row: into edit mode, or out of it.
+    QueueEdit,
+    /// Edit, or Done, at the foot of a list that can be edited.
+    LibEdit,
+    /// Rename, delete, remove or move a row of a list being edited: the
+    /// list, the row's place from 1, and what to do.
+    LibDo(LibList, usize, LibDo),
+    /// Lock the controller.
+    Lock,
+    /// Ask for a postcode for local radio.
+    ChangeLocation,
+    /// Make this place of TuneIn's (its id, its name) local radio's.
+    SetCity(String, String),
+    /// Minutes, or 0 for off.
+    Sleep(u32),
+    /// Open the picker for a time or a date.
+    Pick(crate::picker::PickFor),
+    /// Tell a speaker its color: the speaker, and the color's key ('' is
+    /// Unknown).
+    PlayerColor(String, String),
+    /// Choose the sleep timer of this room.
+    SleepFor(String),
+    Style(usize),
+    Locale(usize),
+    /// Join the Wi-Fi network at this place in the host's list.
+    Network(usize),
+    /// Join the saved network of this name.
+    JoinNetwork(String),
+    /// Type the name of a network that is not in the list.
+    OtherNetwork,
+    /// Type a new password for the network of this name.
+    NetworkPassword(String),
+    /// Forget the saved network of this name.
+    ForgetNetwork(String),
+    /// Bluetooth on or off.
+    BtPower,
+    /// Look for new Bluetooth devices.
+    BtScan,
+    /// Pair with the device of this address, found by a search.
+    BtPair(String),
+    BtConnect(String),
+    BtDisconnect(String),
+    /// Remove the pairing with this device.
+    BtForget(String),
+    /// The answer to the pairing question.
+    BtConfirm(bool),
+    /// The player's sound to the headphone jack.
+    OutputJack,
+    /// The player's sound to this Bluetooth device.
+    OutputBluetooth(String),
+    /// Search the band for FM stations.
+    FmScan,
+    /// Play this frequency, in kHz, on the player itself.
+    FmPlay(u32),
+    /// On the volume page: take hold of a room's bar (or the group's,
+    /// `true`), or let it go.
+    HoldVolume(String, bool),
+    /// Remove a library folder: its system and id.
+    RemoveShare(String, String),
+    /// Minutes east of UTC.
+    /// A zone of the speakers' table, or with none the speakers' own.
+    TimeZone(Option<usize>),
+    /// Install the version offered, and watch it on the Updates page.
+    UpdateNow,
+    SplitRings,
+    /// Sign in to the Sonos account (asks for the email, then the
+    /// password), or sign out of it.
+    AccountSignIn,
+    AccountSignOut,
+    InvertWheel,
+    /// Between the two frame rates.
+    FrameRate,
+    BatteryPercent,
+    /// Show the frames drawn each second, and a moving style's frame time.
+    Debug,
+    Alarm(String, bool),
+    LineIn(String),
+    Host(HostAction),
+}
+
+/// Things only the machine the app runs on can do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostAction {
+    PowerOff,
+    Restart,
+    /// Panel brightness, 1 to 10.
+    Brightness(u8),
+    /// Look for a newer version of the app.
+    CheckUpdate,
+    /// Download and install the version that was found.
+    InstallUpdate,
+    /// Light the screen, as a key press would.
+    Wake,
+    /// Buzz the player's vibration motor for this many milliseconds, this
+    /// hard (a force-feedback rumble magnitude, up to 0xffff).
+    Rumble(u16, u16),
+    /// Start the Doom program, and stop it.
+    DoomStart,
+    DoomStop,
+}
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub title: String,
+    pub detail: String,
+    pub value: String,
+    pub mark: Mark,
+    /// A backend path for the row's picture, or empty.
+    pub art: String,
+    pub action: Action,
+    pub dim: bool,
+    /// A style's chip before the title: its index.
+    pub chip: Option<usize>,
+    /// A picture drawn here, not fetched, before the title.
+    pub picture: Option<ImageId>,
+    /// A service's rating icon, drawn as the glyphs are: its picture at
+    /// rest, and on the line.
+    pub stencil: Option<(ImageId, ImageId)>,
+    /// CR300's glyph at the head of the row (`row_glyph`), where it has no
+    /// picture.
+    pub glyph: Option<usize>,
+    /// No place for a picture, even on a page of pictures: a row CR300
+    /// draws with nothing at its head (a search, More from).
+    pub bare: bool,
+    /// A piece of music or a place in a source (CR300's ItemRow): on a page
+    /// of pictures, only such a row keeps a place for one. A row the app
+    /// adds to such a page (Search, My Radio Stations, Change Location)
+    /// has none, as CR300's plain Row has none.
+    pub item: bool,
+    /// The glyph is in the accent at rest too (CR300's row that adds).
+    pub glyph_lit: bool,
+    /// The value is in the accent: a switch that is on.
+    pub lit: bool,
+    /// The title is in the accent: a row that saves or finishes (CR300's
+    /// row-go).
+    pub go: bool,
+    /// A level from 0 to 1 shown as a bar in the row (a room's volume).
+    pub bar: Option<f32>,
+    pub held: bool,
+    /// A picture at the row's end in place of a value.
+    pub trail_picture: Option<ImageId>,
+    /// Letters shown in a round tile where a service has no logo.
+    pub initials: String,
+    /// A line each for the left column, in place of the detail (a scene's
+    /// groups).
+    pub parts: Vec<String>,
+    /// CR300's infinity in place of a value: a scene on until it is ended.
+    pub endless: bool,
+    /// A line in the accent under the value (a build waiting), with the
+    /// Update glyph before it when `note_glyph`.
+    pub note: String,
+    pub note_glyph: bool,
+    /// A heading among the rows, or with no title a hairline, that turns
+    /// with them and is never stopped on (CR300's lens head).
+    pub head: bool,
+    /// The place of a row not read yet, in a list gone to part way down.
+    pub hole: bool,
+    /// What the setting does, shown at the left while its row is on the
+    /// line (CR300's data-c3-say).
+    pub say: String,
+}
+
+impl Entry {
+    pub fn new(title: impl Into<String>, action: Action) -> Entry {
+        Entry { title: title.into(), detail: String::new(), value: String::new(), mark: Mark::None, art: String::new(), action, dim: false, chip: None, picture: None, stencil: None, glyph: None, bare: false, item: false, glyph_lit: false, lit: false, go: false, bar: None, held: false, trail_picture: None, initials: String::new(), parts: Vec::new(), endless: false, note: String::new(), note_glyph: false, head: false, hole: false, say: String::new() }
+    }
+
+    /// The place of a row not read yet.
+    pub fn hole() -> Entry {
+        Entry { hole: true, dim: true, ..Entry::new("", Action::None) }
+    }
+
+    /// A heading the wheel passes over; with no words, a hairline.
+    pub fn head(title: impl Into<String>) -> Entry {
+        Entry { head: true, ..Entry::new(title, Action::None) }
+    }
+
+    pub fn opens(title: impl Into<String>, kind: Kind) -> Entry {
+        let title = title.into();
+        Entry { mark: Mark::Opens, ..Entry::new(title.clone(), Action::Open(kind, title)) }
+    }
+
+    /// A row that opens a page but, as in CR300, shows no chevron: one
+    /// that asks or changes something rather than going on to a list.
+    pub fn opens_plain(title: impl Into<String>, kind: Kind) -> Entry {
+        Entry::opens(title, kind).plain()
+    }
+
+    /// The row with CR300's glyph of this name at its head, as its lists
+    /// draw it.
+    pub fn lead(mut self, name: &str) -> Entry {
+        self.glyph = crate::row_glyph::find(name, crate::row_glyph::LIST);
+        self
+    }
+
+    /// The row with CR300's glyph at its head, as the Music menu draws it.
+    pub fn menu_lead(mut self, name: &str) -> Entry {
+        self.glyph = crate::row_glyph::find(name, crate::row_glyph::MENU);
+        self
+    }
+
+    /// The row with no place for a picture.
+    pub fn bare(mut self) -> Entry {
+        self.bare = true;
+        self
+    }
+
+    /// The same row, doing something else when pressed.
+    pub fn with(mut self, action: Action) -> Entry {
+        self.action = action;
+        self
+    }
+
+    pub fn detail(mut self, detail: impl Into<String>) -> Entry {
+        self.detail = detail.into();
+        self
+    }
+
+    pub fn value(mut self, value: impl Into<String>) -> Entry {
+        self.value = value.into();
+        self
+    }
+
+    pub fn mark(mut self, mark: Mark) -> Entry {
+        self.mark = mark;
+        self
+    }
+
+    /// What the setting does, said at the left while the row is chosen.
+    pub fn say(mut self, words: &str) -> Entry {
+        self.say = words.to_owned();
+        self
+    }
+
+    /// Drawn dim: a note, not a choice.
+    pub fn dim(mut self) -> Entry {
+        self.dim = true;
+        self
+    }
+
+    /// One of several choices, chosen or not: only the chosen one is
+    /// marked.
+    pub fn check(self, on: bool) -> Entry {
+        self.mark(if on { Mark::Checked } else { Mark::Unchecked })
+    }
+
+    /// A row of a list where several are ticked: a tick box at its head.
+    pub fn tick(self, on: bool) -> Entry {
+        self.mark(if on { Mark::Ticked } else { Mark::Unticked })
+    }
+
+    /// A switch's value, in the accent while it is on.
+    pub fn lit(mut self, on: bool) -> Entry {
+        self.lit = on;
+        self
+    }
+
+    /// A row that saves or finishes, its title in the accent.
+    pub fn go(mut self) -> Entry {
+        self.go = true;
+        self
+    }
+
+    /// A row that adds something: CR300's glyph, always in the accent.
+    pub fn adds(mut self, glyph: &str) -> Entry {
+        self = self.lead(glyph);
+        self.glyph_lit = true;
+        self
+    }
+
+    /// No chevron, though the row opens a page (CR300 marks only rows that
+    /// go on to another list).
+    pub fn plain(mut self) -> Entry {
+        if self.mark == Mark::Opens {
+            self.mark = Mark::None;
+        }
+        self
+    }
+}
+
+/// The words in the column at a list's left, `column` wide, over a screen
+/// `h` high, all pages alike: CR300's place and size for them. Words too
+/// long for that start higher, then are set smaller, until all of them
+/// fit. `under` keeps them clear of a picture that tall at the column's
+/// top. Returns where the next line would go.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_side_words(list: &mut DrawList, fonts: &mut Fonts, style: &Style, words: &str, column: f32, under: f32, h: f32, alpha: f32) -> f32 {
+    const PLACE: f32 = 122.0 * 0.8;
+    const LEADING: f32 = 1.36;
+    let highest = STATUS_H + HEADING_H + 4.0 + under;
+    let paras: Vec<&str> = words.split('\n').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let mut size = 14.5 * crate::view::SIDE_TEXT;
+    let (lines, tall, text) = loop {
+        let text = TextStyle { size, weight: 400, color: style.ink.alpha(style.dim * alpha) };
+        // Each line, and whether it starts a paragraph after the first.
+        let mut lines: Vec<(String, bool)> = Vec::new();
+        for para in &paras {
+            for (n, line) in fonts.wrap(para, text, column - 21.0 - 10.0, 40).into_iter().enumerate() {
+                lines.push((line, n == 0 && !lines.is_empty()));
+            }
+        }
+        let gaps = lines.iter().filter(|l| l.1).count() as f32 * 0.5;
+        let tall = (lines.len() as f32 + gaps) * size * LEADING;
+        if highest + tall <= h - 4.0 || size <= 11.5 {
+            break (lines, tall, text);
+        }
+        size -= 0.5;
+    };
+    let mut y = PLACE.max(highest).min(h - 4.0 - tall).max(highest) + size;
+    for (line, new) in &lines {
+        if *new {
+            y += size * LEADING * 0.5;
+        }
+        if y > h - 4.0 {
+            break;
+        }
+        fonts.draw(list, line, 21.0, y, text);
+        y += size * LEADING;
+    }
+    y
+}
+
+/// Before a line of a page of words that is a heading, drawn bold.
+pub const HEADING_MARK: char = '\u{2}';
+
+pub struct ListScreen {
+    pub id: u64,
+    pub kind: Kind,
+    pub title: String,
+    pub entries: Vec<Entry>,
+    pub drum: Drum,
+    /// A fetch is out and nothing is shown yet.
+    pub loading: bool,
+    /// Where the next page starts, if there is one.
+    pub next: Option<usize>,
+    pub fetching: bool,
+    pub total: usize,
+    /// Shown in place of rows when the list could not be read.
+    pub message: String,
+    /// The item an item menu is about.
+    pub subject: Option<Box<Item>>,
+    /// Thumbnails are drawn (and their places kept) on this list.
+    pub thumbs: bool,
+    /// On a page of words alone: the first line shown, and from the last
+    /// drawing, how many lines there are and how many fit.
+    pub scroll: usize,
+    pub lines: std::cell::Cell<(usize, usize)>,
+    /// The words last drawn, broken into lines, by what they were and how
+    /// wide: a long page is not broken again for every frame.
+    wrapped: std::cell::RefCell<(u64, Vec<(String, f32, bool)>)>,
+    /// How far down the page's words begin, below a picture drawn over
+    /// them (a service's logo on its sign-in pages).
+    pub prose_drop: std::cell::Cell<f32>,
+    /// Where each letter starts, as the backend gave it.
+    pub letters: Vec<(char, usize)>,
+}
+
+pub const STATUS_H: f32 = 28.0;
+pub const HEADING_H: f32 = 34.0;
+
+impl ListScreen {
+    pub fn new(id: u64, kind: Kind, title: String) -> ListScreen {
+        let thumbs = matches!(kind, Kind::Queue | Kind::Favorites | Kind::Playlists | Kind::SavedRadio | Kind::Browse(_) | Kind::Service { .. } | Kind::SearchResults { .. });
+        ListScreen {
+            id,
+            kind,
+            title,
+            entries: Vec::new(),
+            drum: Drum::new(0),
+            loading: false,
+            next: None,
+            fetching: false,
+            total: 0,
+            message: String::new(),
+            subject: None,
+            thumbs,
+            scroll: 0,
+            lines: std::cell::Cell::new((0, 0)),
+            wrapped: Default::default(),
+            prose_drop: std::cell::Cell::new(0.0),
+            letters: Vec::new(),
+        }
+    }
+
+    /// Where each letter starts: the backend's places, or the rows'.
+    pub fn letter_starts(&self) -> Vec<(char, usize)> {
+        let rows: Vec<(usize, &str)> = self.entries.iter().enumerate().filter(|(_, e)| !e.hole && !e.head).map(|(i, e)| (i, e.title.as_str())).collect();
+        crate::letters::starts(&self.letters, &rows)
+    }
+
+    /// The page the wheel wants read next, `page` rows long: the rows not
+    /// read nearest the focus within `ahead` rows, or past the end.
+    pub fn want_page(&self, page: usize, ahead: usize) -> Option<usize> {
+        if self.fetching {
+            return None;
+        }
+        let f = self.drum.focus();
+        let len = self.entries.len();
+        let lo = f.saturating_sub(ahead);
+        let hi = (f + ahead).min(len);
+        let near = (lo..hi).filter(|i| self.entries[*i].hole).min_by_key(|i| i.abs_diff(f));
+        if let Some(i) = near {
+            // The run of rows not read that it is in.
+            let (mut a, mut b) = (i, i + 1);
+            while a > 0 && self.entries[a - 1].hole {
+                a -= 1;
+            }
+            while b < len && self.entries[b].hole {
+                b += 1;
+            }
+            // Read from the end nearer the wheel: the run's top when the
+            // wheel comes down into it, the page ending at its foot when it
+            // comes up.
+            let from_foot = f >= b || (f >= a && b - f <= f - a);
+            return Some(if from_foot { a.max(b.saturating_sub(page)) } else { a });
+        }
+        self.next.filter(|_| f + ahead >= len)
+    }
+
+    pub fn focused(&self) -> Option<&Entry> {
+        self.entries.get(self.drum.focus()).filter(|e| !e.head)
+    }
+
+    /// Replace the rows, keeping the focus on the same row number.
+    pub fn set_entries(&mut self, entries: Vec<Entry>) {
+        self.entries = entries;
+        self.drum.clamp(self.entries.len());
+        self.off_heads(1);
+    }
+
+    /// Turn the wheel's way by `steps` rows, passing over headings.
+    /// Returns true if the focus moved.
+    pub fn turn(&mut self, steps: i32) -> bool {
+        let before = self.drum.focus();
+        let len = self.entries.len();
+        self.drum.turn(steps, len);
+        self.off_heads(if steps < 0 { -1 } else { 1 });
+        self.drum.focus() != before
+    }
+
+    /// Put the focus on a row, the turn shown, off any heading.
+    pub fn glide(&mut self, at: usize) {
+        let len = self.entries.len();
+        self.drum.glide(at, len);
+        self.off_heads(1);
+    }
+
+    /// Put the focus on a row at once, off any heading.
+    pub fn jump(&mut self, at: usize) {
+        // Before its rows arrive a list may be put where they will be.
+        self.drum.jump(at);
+        self.off_heads(1);
+    }
+
+    /// A heading is never the focus: on one, move on the way given, or
+    /// back the other way at the end of the list.
+    fn off_heads(&mut self, way: i32) {
+        let len = self.entries.len();
+        let is_head = |i: usize, e: &[Entry]| e.get(i).is_some_and(|e| e.head);
+        if !is_head(self.drum.focus(), &self.entries) {
+            return;
+        }
+        for way in [way, -way] {
+            let mut at = self.drum.focus() as i64;
+            while at >= 0 && (at as usize) < len && is_head(at as usize, &self.entries) {
+                at += way as i64;
+            }
+            if at >= 0 && (at as usize) < len {
+                let len = self.entries.len();
+                self.drum.glide(at as usize, len);
+                return;
+            }
+        }
+    }
+
+    /// Draw the list. With `prose`, the words are a paragraph at the left
+    /// and the arc with its choices stands at the right.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&self, list: &mut DrawList, fonts: &mut Fonts, style: &Style, images: &Images, art_id: impl Fn(&str) -> ImageId, w: f32, h: f32, loading_text: &str, prose: &str) {
+        self.draw_from(list, fonts, style, images, art_id, 0.0, w, h, loading_text, prose);
+    }
+
+    /// Draw the list with its rows starting `left` pixels in, the rest of
+    /// the screen left for something beside them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_from(&self, list: &mut DrawList, fonts: &mut Fonts, style: &Style, images: &Images, art_id: impl Fn(&str) -> ImageId, left: f32, w: f32, h: f32, loading_text: &str, prose: &str) {
+        let mut top = STATUS_H;
+        if self.kind != Kind::Rooms {
+            let heading = TextStyle { size: 19.0, weight: 400, color: style.ink };
+            let aside = TextStyle { size: 12.0, weight: 400, color: style.ink.alpha(0.72) };
+            let count = if self.total > 0 { format!("{} / {}", (self.drum.focus() + 1).min(self.total), self.total) } else { String::new() };
+            let count_w = if count.is_empty() { 0.0 } else { fonts.draw_right(list, &count, w - 16.0, top + 22.0, aside) + 12.0 };
+            let title = fonts.fit(&self.title, heading, w - 30.0 - count_w);
+            fonts.draw(list, &title, 14.0, top + HEADING_H / 2.0 + 19.0 * BASELINE_SHIFT, heading);
+            top += HEADING_H;
+        }
+        if self.kind.plain() {
+            // Facts, a row each: the name dim at the left, the value at the right.
+            let name = TextStyle { size: 13.0, weight: 400, color: style.ink.alpha(0.6) };
+            let value = TextStyle { size: 15.0, weight: 400, color: style.ink };
+            let mut baseline = top + 22.0;
+            let x = left + 20.0;
+            for e in &self.entries {
+                if baseline > h - 8.0 {
+                    break;
+                }
+                let name_w = fonts.draw(list, &e.detail, x, baseline, name) + 16.0;
+                let shown = fonts.fit(&e.title, value, w - 20.0 - x - name_w);
+                fonts.draw_right(list, &shown, w - 20.0, baseline, value);
+                list.fill(Rect::new(x, baseline + 11.0, w - 20.0 - x, 1.0), 0.0, style.ink.alpha(0.08));
+                baseline += 32.0;
+            }
+            return;
+        }
+        let mut area = Rect::new(left, top, w - left, h - top);
+        // A page of words alone has the screen's width; one with choices
+        // keeps the right for their arc, and its words are the column's.
+        if !prose.is_empty() && !(self.entries.is_empty() && !self.loading) {
+            draw_side_words(list, fonts, style, prose, left, self.prose_drop.get(), h, 1.0);
+        } else if !prose.is_empty() {
+            let column = w;
+            // What an update brings is there to be read through; the rest
+            // (licenses, a sign-in's steps) is set smaller, to fit.
+            let k = if self.kind == Kind::UpdateChanges { 17.0 / 13.0 } else { 1.0 };
+            let text = TextStyle { size: 13.0 * k, weight: 400, color: style.ink.alpha(0.86) };
+            let bold = TextStyle { weight: 700, color: style.ink, ..text };
+            // Each line with the space above it; the page scrolls a line
+            // at a time from `scroll`.
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                (prose, column.to_bits()).hash(&mut hasher);
+                hasher.finish()
+            };
+            let mut wrapped = self.wrapped.borrow_mut();
+            if wrapped.0 != key || wrapped.1.is_empty() {
+                let mut lines: Vec<(String, f32, bool)> = Vec::new();
+                for para in prose.split('\n').filter(|p| !p.trim().is_empty()) {
+                    let (para, heading) = para.trim().strip_prefix(HEADING_MARK).map_or((para.trim(), false), |words| (words, true));
+                    let above = if heading { 30.0 } else { 24.0 } * k;
+                    for (n, line) in fonts.wrap(para, if heading { bold } else { text }, column - 34.0, 40).into_iter().enumerate() {
+                        lines.push((line, if n == 0 && !lines.is_empty() { above } else { 17.0 * k }, heading));
+                    }
+                }
+                *wrapped = (key, lines);
+            }
+            let lines = &wrapped.1;
+            let first = self.scroll.min(lines.len().saturating_sub(1));
+            let mut baseline = top + (12.0 - 17.0) * k + self.prose_drop.get();
+            let mut fit = 0;
+            for (line, gap, heading) in &lines[first.min(lines.len())..] {
+                let next = baseline + if fit == 0 { 17.0 * k } else { *gap };
+                if next > h - 8.0 {
+                    break;
+                }
+                baseline = next;
+                fonts.draw(list, line, 18.0, baseline, if *heading { bold } else { text });
+                fit += 1;
+            }
+            self.lines.set((lines.len(), fit));
+            if lines.len() > fit {
+                // How far down the page is, as a thin bar at the right.
+                let track = h - top - 16.0;
+                let bar = (track * fit as f32 / lines.len() as f32).max(16.0);
+                let at = (track - bar) * first as f32 / (lines.len() - fit).max(1) as f32;
+                list.fill(Rect::new(w - 8.0, top + 8.0 + at, 3.0, bar), 1.5, style.ink.alpha(0.25));
+            }
+            area = Rect::new(column, top, w - column, h - top);
+        }
+
+        let rows: Vec<Row> = self
+            .entries
+            .iter()
+            .map(|e| Row {
+                title: &e.title,
+                detail: &e.detail,
+                // A row with a value shows the value alone; Now Playing's
+                // rows and the Music menu's show no chevron (CR300).
+                mark: if e.mark == Mark::Opens && (!e.value.is_empty() || matches!(self.kind, Kind::NowMenu | Kind::Music)) { Mark::None } else { e.mark },
+                value: &e.value,
+                thumb: match e.picture {
+                    // A row with CR300's glyph and no picture keeps no
+                    // place for one.
+                    None if (e.glyph.is_some() || e.bare) && e.art.is_empty() => None,
+                    Some(id) => Some(Some(id).filter(|id| images.contains(*id))),
+                    // A row with a picture of its own (a service's logo)
+                    // shows it on any page; a page of pictures keeps a
+                    // place for one on every row.
+                    None => ((self.thumbs && e.item) || !e.art.is_empty()).then(|| if e.art.is_empty() { None } else { Some(art_id(&e.art)).filter(|id| images.contains(*id)) }),
+                },
+                glyph: e.glyph.filter(|_| e.picture.is_none() && e.art.is_empty()),
+                stencil: e.stencil,
+                glyph_lit: e.glyph_lit,
+                lit: e.lit,
+                go: e.go,
+                bar: e.bar,
+                held: e.held,
+                trail_picture: e.trail_picture,
+                initials: if e.art.is_empty() { &e.initials } else { "" },
+                endless: e.endless,
+                note: &e.note,
+                note_glyph: e.note_glyph,
+                dim: e.dim,
+                chip: e.chip,
+                head: e.head,
+                carry: self.kind == Kind::Lyrics,
+            })
+            .collect();
+        self.drum.draw(list, fonts, style, area, &rows);
+
+        let note = if !self.message.is_empty() {
+            &self.message
+        } else if self.loading && self.entries.is_empty() {
+            loading_text
+        } else {
+            ""
+        };
+        if !note.is_empty() {
+            let text = TextStyle { size: 15.0, weight: 400, color: style.ink.alpha(0.72) };
+            // In the list's own part of the screen, beside whatever is at
+            // its left.
+            let lines = fonts.wrap(note, text, area.w - 120.0, 4);
+            let mut baseline = area.y + area.h / 2.0 - (lines.len() as f32 - 1.0) * 10.0 + 5.0;
+            for line in lines {
+                fonts.draw(list, &line, area.x + 60.0, baseline, text);
+                baseline += 20.0;
+            }
+        }
+    }
+}
