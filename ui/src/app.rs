@@ -190,6 +190,8 @@ const SLEEP_READ_EVERY: f32 = 30.0;
 /// How long the search for speakers goes on, with Wi-Fi up, before OK is
 /// offered to choose another network.
 const SEARCH_HINT_AFTER: f32 = 30.0;
+/// How often the backend is asked to look again once it has found none.
+const SEARCH_AGAIN: f32 = 30.0;
 /// How many times a second the looking dots move.
 const LOOKING_STEPS: f32 = 12.0;
 /// Online Updates shows each look for at least this long, once around for
@@ -239,6 +241,8 @@ const MOTION_BUDGET_MS: f32 = 7.0;
 const MOTION_BUDGET_GLIDING_MS: f32 = 2.5;
 /// The least time between frames drawn on their own thread, in seconds.
 const MOTION_WORKER_GAP: f32 = 1.0 / 12.0;
+/// The same at the lowest frame rate, which a shorter wait would save little.
+const MOTION_WORKER_GAP_LOW: f32 = 1.0 / 6.0;
 
 /// How the picture in motion is coming along.
 struct MotionRun {
@@ -386,7 +390,7 @@ pub struct Settings {
     /// On the ring, S1 rooms inside and S2 rooms on a ring of their own.
     pub split_rings: bool,
     pub invert_wheel: bool,
-    /// The most frames drawn in a second: 60, or 30 to save the battery.
+    /// The most frames drawn in a second: 60, or 30 or 15 to save the battery.
     pub frame_rate: u8,
     /// The charge is written beside the battery in the status line.
     pub battery_percent: bool,
@@ -983,6 +987,10 @@ pub struct App {
     /// How long the screen that finds the speakers has been searching with
     /// Wi-Fi up.
     searching_for: f32,
+    /// How long the backend has looked on this network and had no speakers
+    /// to tell of, and how long since it was last asked to look.
+    none_for: f32,
+    search_age: f32,
     wifi_requests: Vec<wifi::Request>,
     /// What Bluetooth has, once the host has said; none on a player without it.
     bluetooth: Option<crate::bluetooth::Bluetooth>,
@@ -1305,6 +1313,8 @@ impl App {
             wifi_expected: false,
             search_asked: false,
             searching_for: 0.0,
+            none_for: 0.0,
+            search_age: 0.0,
             wifi_requests: Vec::new(),
             bluetooth: None,
             bt_requests: Vec::new(),
@@ -1540,7 +1550,8 @@ impl App {
             // Saving the battery, it is always that long: the pictures are
             // most of the work, and each still fades into the next.
             let sparing = self.settings.frame_rate < 60;
-            if !worker.busy() && ((done.is_some() && !sparing) || self.motion_run.since_offer >= MOTION_WORKER_GAP) {
+            let gap = if self.settings.frame_rate < 30 { MOTION_WORKER_GAP_LOW } else { MOTION_WORKER_GAP };
+            if !worker.busy() && ((done.is_some() && !sparing) || self.motion_run.since_offer >= gap) {
                 worker.offer(generation, engine, w, h, screen_w, screen_h, quiet);
                 self.motion_run.since_offer = 0.0;
             }
@@ -2676,6 +2687,7 @@ impl App {
         }
         if self.wifi.connected.is_none() {
             self.searching_for = 0.0;
+            self.none_for = 0.0;
         }
         // The networks are never put over what is on the screen unasked: a
         // player carried from one access point to the next is off the
@@ -2723,7 +2735,20 @@ impl App {
     /// The screen that finds the speakers is in front: nothing but Home's
     /// page is open.
     pub(crate) fn connecting_shown(&self) -> bool {
-        self.connecting() && self.stack.len() == 1
+        (self.connecting() || self.dawning()) && self.stack.len() == 1
+    }
+
+    /// Speakers have been found on a network that had none: the sun comes up
+    /// before Home does.
+    fn dawning(&self) -> bool {
+        !self.connecting() && self.boot.as_ref().is_none_or(|b| b.settled()) && self.stack.len() == 1 && self.setup.as_ref().is_some_and(|s| s.dark())
+    }
+
+    /// The network has no Sonos devices: the backend answers, and has had
+    /// none to tell of for a while. One that does not answer yet (it waits
+    /// for every speaker it knows) proves nothing.
+    fn none_found(&self) -> bool {
+        self.connecting() && self.none_for >= SEARCH_HINT_AFTER
     }
 
     /// What that screen says: a line, and the line under it that offers
@@ -2754,11 +2779,18 @@ impl App {
         let front = self.connecting_shown();
         let firmware = self.wifi.firmware.clone();
         if self.setup.is_none() {
-            if !front || !self.boot.as_ref().is_none_or(|b| b.settled()) || !(firmware.is_some() || self.network_offered()) {
+            if !front || !self.boot.as_ref().is_none_or(|b| b.settled()) || !(firmware.is_some() || self.network_offered() || self.none_found()) {
                 return false;
             }
             crate::setup::load(&mut self.images);
-            self.setup = Some(crate::setup::Setup::new(firmware.clone()));
+            self.setup = Some(if firmware.is_none() && self.none_found() { crate::setup::Setup::night() } else { crate::setup::Setup::new(firmware.clone()) });
+        }
+        if self.dawning() {
+            if let Some(setup) = &mut self.setup {
+                setup.set(None, Default::default());
+                setup.tick(dt);
+            }
+            return true;
         }
         if !self.connecting() {
             // Speakers: it goes as the wordmark rises off the screen.
@@ -2779,7 +2811,7 @@ impl App {
         }
         let (line, offer) = self.connecting_words();
         let alone = self.wifi.connected.is_none() && self.wifi.joining.is_none();
-        let mut said = crate::setup::Said { ready: false, line: line.to_owned(), offer: offer.unwrap_or_default().to_owned() };
+        let mut said = crate::setup::Said { ready: false, line: line.to_owned(), offer: offer.unwrap_or_default().to_owned(), none: self.none_found() };
         let Some(setup) = &mut self.setup else { return false };
         if alone && (setup.had_bar() || self.wifi.fresh) {
             said.ready = true;
@@ -2801,7 +2833,7 @@ impl App {
     /// The keys while that screen is in front: OK opens the networks once
     /// they are offered; nothing else does anything.
     fn connecting_input(&mut self, input: Input) {
-        if input == Input::Select && self.wifi.firmware.is_none() && self.connecting_words().1.is_some() {
+        if input == Input::Select && self.connecting() && self.wifi.firmware.is_none() && self.connecting_words().1.is_some() {
             self.wifi_shown = Some(self.stack.len());
             self.open_wifi();
         }
@@ -2819,6 +2851,7 @@ impl App {
             self.stack.truncate(1);
             self.wifi_shown = None;
             self.searching_for = 0.0;
+            self.none_for = 0.0;
         }
     }
 
@@ -6090,6 +6123,8 @@ impl App {
     /// Something on the screen moves to say that a look is under way.
     fn looking_shown(&self) -> bool {
         match self.top() {
+            // The dots of "Searching..." and "Connecting..."
+            _ if self.connecting_shown() => self.wifi.firmware.is_none() && !self.connecting_words().0.is_empty(),
             Screen::List(l) if l.kind == Kind::Wifi => true,
             Screen::List(l) if l.kind == Kind::Updates => self.updates_lines().iter().any(|(_, s)| *s == Standing::Looking),
             _ => false,
@@ -9633,6 +9668,7 @@ impl App {
                     self.stack.truncate(1);
                     self.wifi_shown = None;
                     self.searching_for = 0.0;
+                    self.none_for = 0.0;
                     self.refresh(|_| false);
                     return;
                 }
@@ -9734,7 +9770,11 @@ impl App {
                 self.changed_settings();
             }
             Action::FrameRate => {
-                self.settings.frame_rate = if self.settings.frame_rate == 30 { 60 } else { 30 };
+                self.settings.frame_rate = match self.settings.frame_rate {
+                    60 => 30,
+                    30 => 15,
+                    _ => 60,
+                };
                 self.changed_settings();
             }
             Action::BatteryPercent => {
@@ -9851,6 +9891,7 @@ impl App {
         if self.connecting_shown() && self.wifi_known && self.wifi.connected.is_some() {
             let was = self.searching_for;
             self.searching_for += real_dt;
+            self.none_for = if self.online && self.have_state { self.none_for + real_dt } else { 0.0 };
             dirty |= was < SEARCH_HINT_AFTER && self.searching_for >= SEARCH_HINT_AFTER;
         }
         if let Some(mut boot) = self.boot.take() {
@@ -10006,10 +10047,15 @@ impl App {
         // each time before it looks again. Once the player is on a network
         // and reaches the backend, with no speakers known, it is asked to
         // look now, once for each time the player joins.
+        self.search_age += real_dt;
+        if self.none_found() && self.search_age >= SEARCH_AGAIN {
+            self.search_asked = false;
+        }
         if self.wifi.connected.is_none() || !self.online {
             self.search_asked = false;
         } else if !self.search_asked && !self.state.zones.iter().any(|z| z.uuid != LOCAL_UUID) {
             self.search_asked = true;
+            self.search_age = 0.0;
             // It answers only once it has looked, which can take longer
             // than a command is given, so it is asked as a read is.
             let token = self.next_id;
@@ -10310,6 +10356,9 @@ impl App {
         }
         if self.connecting_shown() && self.searching_for < SEARCH_HINT_AFTER && self.wifi.connected.is_some() {
             sooner(SEARCH_HINT_AFTER - self.searching_for);
+        }
+        if self.connecting_shown() && self.none_for > 0.0 && self.none_for < SEARCH_HINT_AFTER {
+            sooner(SEARCH_HINT_AFTER - self.none_for);
         }
         // Timed lyrics are read four times a second while the song plays.
         if matches!(self.top(), Screen::List(l) if l.kind == Kind::Lyrics) && self.timed_lines().is_some() && self.controlled().is_some_and(|z| z.transport.is_playing) {
