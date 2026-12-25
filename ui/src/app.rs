@@ -352,6 +352,7 @@ mod fm_radio;
 mod home_ring;
 mod levels;
 mod local_room;
+mod offer;
 mod outputs;
 mod rest;
 pub use local_room::{LocalMemory, LocalOut, LocalRow, LOCAL_UUID};
@@ -1096,9 +1097,7 @@ pub struct App {
     row_glyphs: crate::row_glyph::Tinted,
     /// The color each rating icon was last cut in, and the least size.
     rating_colors: HashMap<ImageId, (u32, u8, usize)>,
-    /// The newest version offered, and whether its offer is yet to show.
-    offered: String,
-    offer_waiting: bool,
+    offer: offer::Offer,
 }
 
 fn hash(text: &str) -> ImageId {
@@ -1368,8 +1367,7 @@ impl App {
             room_icons: crate::room_icon::Tinted::default(),
             row_glyphs: crate::row_glyph::Tinted::default(),
             rating_colors: HashMap::new(),
-            offered: String::new(),
-            offer_waiting: false,
+            offer: Default::default(),
         };
         app.settings.style %= style::ALL.len();
         app.room = app.settings.room.clone();
@@ -1457,6 +1455,9 @@ impl App {
         if on != self.dimmed {
             self.dimmed = on;
             self.dirty = true;
+            if !on {
+                self.touched();
+            }
         }
     }
 
@@ -2898,27 +2899,6 @@ impl App {
         (!self.update_changes.trim().is_empty()).then(|| Entry::opens(self.t(Key::WhatsNew), Kind::UpdateChanges))
     }
 
-    /// The host's news about updating the app.
-    pub fn set_update(&mut self, update: Update) {
-        if update != self.update {
-            // A version not offered before is offered once, over whatever
-            // is on the screen (tick_offer).
-            if let Update::Available(version) = &update {
-                if *version != self.offered {
-                    self.offered = version.clone();
-                    self.offer_waiting = true;
-                }
-            }
-            self.update = update;
-            // The offer goes once there is nothing left to offer or to
-            // follow.
-            if !matches!(self.update, Update::Available(_) | Update::Working(_) | Update::Failed(_)) && matches!(self.top(), Screen::List(l) if l.kind == Kind::UpdateOffer) {
-                self.pop();
-            }
-            self.refresh(|_| false);
-        }
-    }
-
     fn update_failure(&self, why: &str) -> String {
         // Anything else is told in full only in the host's log.
         self.t(match why {
@@ -2927,27 +2907,6 @@ impl App {
             _ => Key::UpdateFailedWords,
         })
         .to_owned()
-    }
-
-    /// Put the offer of a new version on the screen once nothing would be
-    /// cut short by it: not over a game, a keyboard or a slider, and not
-    /// where the Updates page already shows it.
-    fn tick_offer(&mut self) -> bool {
-        if !self.offer_waiting || !matches!(self.update, Update::Available(_)) {
-            self.offer_waiting &= matches!(self.update, Update::Checking);
-            return false;
-        }
-        match self.top() {
-            Screen::Game | Screen::Entry(_) | Screen::Slider(_) | Screen::Picker(_) => return false,
-            Screen::List(l) if matches!(l.kind, Kind::Updates | Kind::UpdateOffer) => {
-                self.offer_waiting = false;
-                return false;
-            }
-            _ => {}
-        }
-        self.offer_waiting = false;
-        self.push(Kind::UpdateOffer, self.t(Key::UpdateTitle).to_owned(), None);
-        true
     }
 
     /// Tell the app the name and release of the system it runs on, which
@@ -3672,11 +3631,7 @@ impl App {
                 Entry::opens(t(Key::Scenes), Kind::Scenes).say(t(Key::SayScenes)),
                 Entry::opens(t(Key::AlarmsTimers), Kind::AlarmsTimers(true)).say(t(Key::SayAlarms)),
                 Entry::opens(t(Key::ControllerSettings), Kind::Controller).say(t(Key::SayController)),
-                // Its title says when this player or a speaker has an update
-                // waiting.
-                Entry::opens(t(if matches!(self.update, Update::Available(_)) || self.speaker_update_waiting() { Key::OnlineUpdatesAvailable } else { Key::OnlineUpdates }), Kind::Updates)
-                    .with(Action::Open(Kind::Updates, t(Key::OnlineUpdates).to_owned()))
-                    .say(t(Key::SayUpdates)),
+                Entry::opens(t(Key::OnlineUpdates), Kind::Updates).say(t(Key::SayUpdates)),
                 match self.state.households.as_slice() {
                     [only] => Entry::opens(t(Key::ManageSources), Kind::Sources(only.id.clone())),
                     _ => Entry::opens(t(Key::ManageSources), Kind::SourceSystems),
@@ -3944,11 +3899,13 @@ impl App {
                     _ => {}
                 }
                 let mut rows = vec![app];
+                // The changes stay over Update while it installs, so that
+                // the row chosen stays under the wheel.
+                if matches!(self.update, Update::Available(_) | Update::Working(_)) {
+                    rows.extend(self.changes_row());
+                }
                 match &self.update {
-                    Update::Available(version) => {
-                        rows.push(Entry::new(t(Key::UpdateStart), Action::Host(HostAction::InstallUpdate)).detail(strings::fill(t(Key::VersionOf), &[("version", version)])));
-                        rows.extend(self.changes_row());
-                    }
+                    Update::Available(version) => rows.push(Entry::new(t(Key::UpdateStart), Action::Host(HostAction::InstallUpdate)).detail(strings::fill(t(Key::VersionOf), &[("version", version)]))),
                     Update::Working(percent) => rows.push(Entry::new(t(Key::UpdateStart), Action::None).value(format!("{percent}%"))),
                     _ => {}
                 }
@@ -3956,10 +3913,13 @@ impl App {
                 rows
             }
             Kind::UpdateOffer => match &self.update {
-                Update::Available(version) => [Entry::new(t(Key::UpdateStart), Action::UpdateNow).detail(strings::fill(t(Key::VersionOf), &[("version", version)]))]
+                Update::Available(version) => self
+                    .changes_row()
                     .into_iter()
-                    .chain(self.changes_row())
-                    .chain([Entry::new(t(Key::UpdateNotNow), Action::Cancel)])
+                    .chain([
+                        Entry::new(t(Key::UpdateStart), Action::UpdateNow).detail(strings::fill(t(Key::VersionOf), &[("version", version)])),
+                        Entry::new(t(Key::UpdateNotNow), Action::Cancel),
+                    ])
                     .collect(),
                 // Chosen: how far it has come, until the app starts again.
                 Update::Working(percent) => vec![Entry { dim: true, ..Entry::new(t(Key::UpdateStart), Action::None).value(format!("{percent}%")) }],
@@ -5155,7 +5115,7 @@ impl App {
                     // An update found for the speakers, or begun: read again
                     // wherever it has been read or shows.
                     "softwareUpdate" => {
-                        if !self.speaker_updates.is_empty() || open(self, &|k| matches!(k, Kind::Settings | Kind::Updates | Kind::Music)) {
+                        if !self.speaker_updates.is_empty() || open(self, &|k| matches!(k, Kind::Updates | Kind::Music)) {
                             self.ask_speaker_updates(false);
                         }
                     }
@@ -6113,11 +6073,6 @@ impl App {
     /// as having one).
     fn has_shares(&self, household: &str) -> bool {
         self.library.get(household).and_then(|l| l.get("shares")).and_then(|v| v.as_array()).is_none_or(|s| !s.is_empty())
-    }
-
-    /// Some system has a speaker update waiting to be started.
-    fn speaker_update_waiting(&self) -> bool {
-        self.speaker_updates.values().any(|u| u.get("pending").and_then(|v| v.as_bool()).unwrap_or(false) && u.get("updating").and_then(|v| v.as_array()).is_none_or(|a| a.is_empty()))
     }
 
     /// The battery is filling, in sight of someone: a glint goes across it.
@@ -8347,6 +8302,7 @@ impl App {
         }
         self.key_click = false;
         self.menu_idle = 0.0;
+        self.touched();
         // A detent ticks only where it turns something: not at the end of a
         // list or a slider, nor on a page with nothing to turn.
         let turned = matches!(input, Input::WheelClockwise | Input::WheelCounterclockwise).then(|| (self.wheel_mark(), self.wheel_run.2 < 0.045));
@@ -8473,6 +8429,11 @@ impl App {
         }
         // A key let go after the game gave up the keys means nothing.
         if matches!(input, Input::Pad(..)) {
+            return;
+        }
+        // The offer of a new version has only just come into sight: this
+        // was meant for what it covers.
+        if self.offer_unseen() && matches!(input, Input::Select | Input::Menu | Input::Back | Input::Home) {
             return;
         }
         let input = match input {
@@ -10157,7 +10118,7 @@ impl App {
             _ => {}
         }
         dirty |= self.tick_ring(dt);
-        dirty |= self.tick_offer();
+        dirty |= self.tick_offer(real_dt);
         // The game covers the screen: the style's picture waits under it.
         if self.motion.is_some() && !self.dimmed && !matches!(self.top(), Screen::Game) {
             self.run_motion(dt);
@@ -10345,6 +10306,9 @@ impl App {
         }
         if self.volume_shown > 0.0 {
             sooner(self.volume_shown);
+        }
+        if let Some(t) = self.offer_wake() {
+            sooner(t);
         }
         if self.menu_can_go() {
             sooner(MENU_PUT_AWAY - self.menu_idle);
