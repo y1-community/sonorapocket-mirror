@@ -1620,14 +1620,20 @@ fn the_playing_bars_move_while_shown_and_rest_otherwise() {
     }
     let _ = app.tick(0.0);
     let wake = app.wake_in().expect("the bars ask for another frame");
-    assert!(wake <= 1.0 / 60.0 + 0.001);
+    assert!(wake <= 0.2);
     let before = playing_bars(app.beat);
-    let mut drawn = 0;
+    let (mut drawn, mut shown) = (0, None);
     for _ in 0..30 {
-        drawn += app.tick(1.0 / 60.0) as u32;
+        let tall = playing_bars(app.beat).map(|share| (12.0 * share).round());
+        if app.tick(1.0 / 60.0) {
+            drawn += 1;
+            shown = None;
+        } else if let Some(shown) = shown.replace(tall) {
+            assert_eq!(shown, tall, "drawn again as soon as a bar is taller or shorter");
+        }
     }
-    // Half a second at sixty a second.
-    assert!((29..=30).contains(&drawn), "{drawn}");
+    // Half a second of them, sixty looks a second.
+    assert!((12..=25).contains(&drawn), "{drawn}");
     assert_ne!(playing_bars(app.beat), before);
     assert!(playing_bars(app.beat).iter().all(|h| (0.3..=1.0).contains(h)));
 
@@ -1788,6 +1794,52 @@ fn the_words_turn_to_the_next_line_and_the_turn_is_shown() {
         app.tick(1.0 / 60.0);
     }
     assert!(!list(&app).drum.moving());
+}
+
+/// Four seconds of `app` as a player's loop runs them, after four to settle:
+/// how many times it woke, and how many times it drew the screen.
+fn four_seconds(app: &mut App) -> (usize, usize) {
+    let mut counted = (0, 0);
+    for settled in [false, true] {
+        let mut left = 4.0f32;
+        while left > 0.0 {
+            let slept = app.wake_in().unwrap_or(1.0).clamp(1.0 / 60.0, left.max(1.0 / 60.0));
+            left -= slept;
+            app.settle_motion();
+            let drew = app.tick(slept);
+            if settled {
+                counted = (counted.0 + 1, counted.1 + drew as usize);
+            }
+        }
+    }
+    counted
+}
+
+#[test]
+fn the_screen_is_drawn_no_more_often_than_what_moves_on_it_needs() {
+    let app = |id: &str| {
+        let mut app = app();
+        app.settings.style = crate::style::ALL.iter().position(|s| s.id == id).unwrap();
+        app.draw_motion_apart(2);
+        app.refresh(|_| false);
+        focus(&mut app, "Settings");
+        keys(&mut app, &[Input::Select]);
+        app
+    };
+    // On a page where nothing else moves, a still style draws nothing, a
+    // slow picture only for its fade and the light on the arc, and a quick
+    // one as often as the screen can.
+    assert_eq!(four_seconds(&mut app("basic-black")).1, 0);
+    let (_, slow) = four_seconds(&mut app("midnight-silk"));
+    assert!((30..=80).contains(&slow), "{slow}");
+    let (_, quick) = four_seconds(&mut app("swell"));
+    assert!(quick >= 200, "{quick}");
+    // Home, where a room plays: its halo and bars.
+    let mut home = app("basic-black");
+    keys(&mut home, &[Input::Back]);
+    assert!(home.ring_shown());
+    let (_, still) = four_seconds(&mut home);
+    assert!((100..=200).contains(&still), "{still}");
 }
 
 #[test]
@@ -4098,10 +4150,51 @@ fn a_still_style_has_no_light_on_its_arc() {
 }
 
 #[test]
+fn light_type_over_a_picture_lighter_than_others_stands_in_a_shade() {
+    use crate::draw::Cmd;
+    let mut fonts = Fonts::new();
+    let mut drawn = |style: &str, inputs: &[Input]| {
+        let mut app = app();
+        app.settings.style = crate::style::index_of(style).unwrap();
+        app.refresh(|_| false);
+        keys(&mut app, inputs);
+        for _ in 0..4 {
+            app.tick(0.5);
+        }
+        let mut frame = DrawList::default();
+        app.draw(&mut frame, &mut fonts);
+        frame.cmds
+    };
+    let is_shade = |cmd: &Cmd| matches!(cmd, Cmd::Glyph { key, .. } if key.shade > 0);
+    assert!(!drawn("first-snow", &[]).iter().any(is_shade));
+    // A list's page has a pane of glass, and Now Playing none.
+    for (inputs, which, reach) in [(&[][..], 1, 7), (&[Input::Select][..], 2, 20)] {
+        let cmds = drawn("low-orbit", inputs);
+        let (mut light, mut dark) = (0, 0);
+        for (at, cmd) in cmds.iter().enumerate().filter(|(_, cmd)| !is_shade(cmd)) {
+            let Cmd::Glyph { x, y, key, color } = *cmd else { continue };
+            // All of a run's are under all of its letters.
+            let before = cmds[..at].iter().rev().skip_while(|cmd| matches!(cmd, Cmd::Glyph { .. }) && !is_shade(cmd)).take_while(|cmd| is_shade(cmd));
+            let mut shades = before.filter(|cmd| matches!(cmd, Cmd::Glyph { x: left, y: top, key: of, .. } if (left + reach, top + reach) == (x, y) && *of == crate::text::GlyphKey { shade: which, ..key }));
+            if crate::style::luminance(color) >= 0.18 {
+                assert!(shades.next().is_some(), "{cmd:?} has none");
+                light += 1;
+            } else {
+                assert!(shades.next().is_none(), "{cmd:?} has one");
+                dark += 1;
+            }
+        }
+        assert!(light > 40, "{light} letters");
+        assert!(which == 1 || dark > 0, "a tag with dark letters");
+    }
+}
+
+#[test]
 fn a_style_in_motion_goes_on_from_the_one_before() {
     let mut app = app();
     let mut wear = |name: &str| {
         app.settings.style = crate::style::index_of(name).unwrap();
+        app.refresh(|_| false);
         app.tick(0.0);
         let from = app.motion.as_ref().map(|m| m.clock());
         for _ in 0..20 {

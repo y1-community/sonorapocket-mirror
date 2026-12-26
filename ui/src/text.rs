@@ -13,6 +13,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::rc::Rc;
 
 use ab_glyph::{point, Font, FontArc, FontRef, GlyphId, Outline, OutlineCurve, OutlinedGlyph, Point, ScaleFont, VariableFont};
@@ -47,17 +48,68 @@ const LAYOUT_LIMIT: usize = 512;
 /// Sizes are kept in half pixels, so a row that grows while the list turns
 /// does not fill the cache with one bitmap per frame.
 const SIZE_STEPS_PER_PX: f32 = 2.0;
+/// How many bitmaps are kept, and the measures of how many letters.
 const CACHE_LIMIT: usize = 4096;
+const STEP_LIMIT: usize = 8192;
 const ELLIPSIS: char = '\u{2026}';
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlyphKey {
     /// 0 is the bundled font; fallbacks follow in the order they were added.
     pub font: u8,
     pub glyph: u16,
     pub size_steps: u16,
     pub weight: u16,
+    /// Which of its shades it is, by its place in `SHADES` and one more; the
+    /// letter itself is 0.
+    pub shade: u8,
 }
+
+impl Hash for GlyphKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let GlyphKey { font, glyph, size_steps, weight, shade } = *self;
+        state.write_u64(u64::from(font) << 56 | u64::from(shade) << 48 | u64::from(glyph) << 32 | u64::from(size_steps) << 16 | u64::from(weight));
+    }
+}
+
+/// Hashes the keys letters are kept by, which are one number each. A page is
+/// some hundreds of letters, and each of them is looked up every time it is
+/// drawn: the usual hasher would be most of the work.
+#[derive(Clone, Copy, Default)]
+pub struct Quick(u64);
+
+impl Hasher for Quick {
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&byte| self.write_u64(byte.into()));
+    }
+
+    fn write_u64(&mut self, key: u64) {
+        let mixed = (self.0 ^ key).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// A map whose keys it hashes.
+pub type Quickly<K, V> = HashMap<K, V, BuildHasherDefault<Quick>>;
+
+impl GlyphKey {
+    /// What this letter's shade is kept under, over a pane of glass or on a
+    /// `bare` picture.
+    pub fn shade(self, bare: bool) -> GlyphKey {
+        GlyphKey { shade: u8::from(bare) + 1, ..self }
+    }
+}
+
+/// The shades a letter may stand in, as CSS has the blurs they are laid over
+/// each other with, on CR300's screen: over a pane of glass, and where there
+/// is none. And how far each reaches past its letter here, in pixels.
+const SHADES: [(&[f32], u32); 2] = [(&[2.0, 3.0, 6.0], 7), (&[2.0, 3.0, 6.0, 10.0, 18.0], 20)];
+/// How large things are here against CR300's.
+const AGAINST: f32 = 0.8;
 
 /// A glyph's coverage, one byte per pixel.
 pub struct GlyphBitmap {
@@ -103,18 +155,42 @@ struct Layout {
     width: f32,
 }
 
-/// The pen along a line being measured: how far it has come, and the glyph
+/// The pen along a line being measured: how far it has come, and the letter
 /// it last stood on, whose kerning the next one takes.
 #[derive(Clone, Copy, Default)]
 struct Pen {
     x: f32,
-    last: Option<(u8, GlyphId)>,
+    last: Option<char>,
+}
+
+/// A letter as it stands after another one, or first on a line, at one
+/// weight: which font has it, its glyph there, and in that font's units how
+/// far the pen goes on from it and how much further from the other it stands.
+#[derive(Clone, Copy)]
+struct Step {
+    font: u8,
+    id: GlyphId,
+    advance: f32,
+    kern: f32,
+    em: f32,
+}
+
+impl Step {
+    /// How far the pen goes on, and how much further off the letter is, in
+    /// pixels at a size.
+    fn at(&self, size: f32) -> (f32, f32) {
+        let scale = size / self.em;
+        (self.advance * scale, self.kern * scale)
+    }
 }
 
 pub struct Fonts {
     faces: HashMap<u16, FontRef<'static>>,
     fallbacks: Vec<Fallback>,
-    cache: HashMap<GlyphKey, Cached>,
+    cache: Quickly<GlyphKey, Cached>,
+    /// The letters measured so far, each by itself, the one before it, and
+    /// the weight, in one number.
+    steps: Quickly<u64, Step>,
     layouts: HashMap<(String, u16, u16), Rc<Layout>>,
 }
 
@@ -145,11 +221,18 @@ impl Default for Fonts {
     }
 }
 
-/// Advance and kerning for one glyph, in pixels at `size`.
-fn metrics<F: Font>(face: &F, id: GlyphId, prev: Option<GlyphId>, size: f32) -> (f32, f32) {
-    let scale = size / face.units_per_em().unwrap_or(1000.0);
-    let kern = prev.map_or(0.0, |p| face.kern_unscaled(p, id) * scale);
-    (face.h_advance_unscaled(id) * scale, kern)
+/// The bundled font at a weight.
+fn face_at<'a>(faces: &'a mut HashMap<u16, FontRef<'static>>, weight: u16) -> &'a FontRef<'static> {
+    faces.entry(weight).or_insert_with(|| {
+        let mut font = FontRef::try_from_slice(FONT_DATA).expect("the bundled font parses");
+        font.set_variation(b"wght", weight as f32);
+        font
+    })
+}
+
+/// A glyph after another one of the same font, or after none.
+fn step<F: Font>(face: &F, font: u8, id: GlyphId, before: Option<GlyphId>) -> Step {
+    Step { font, id, advance: face.h_advance_unscaled(id), kern: before.map_or(0.0, |before| face.kern_unscaled(before, id)), em: face.units_per_em().unwrap_or(1000.0) }
 }
 
 /// Widen an outline's bounds until they hold all of it. ab_glyph cuts them
@@ -200,6 +283,50 @@ fn fill<F: Font>(face: &F, id: GlyphId, outline: Outline, size: f32) -> Cached {
     Cached { left: bounds.min.x.floor() as i32, top: bounds.min.y.floor() as i32, bitmap: Some(GlyphBitmap { w, h, data }) }
 }
 
+/// A letter blurred, once for each of `blurs`, and all of that laid over each
+/// other, on a picture that goes `reach` past the letter on every side. (In
+/// whole numbers, which a small processor adds up four at a time.)
+fn shaded(letter: &GlyphBitmap, blurs: &[f32], reach: u32) -> GlyphBitmap {
+    let (wide, high, reach) = (letter.w as usize, letter.h as usize, reach as usize);
+    let (w, h) = (wide + 2 * reach, high + 2 * reach);
+    // How much is still seen through it, out of 65,535.
+    let mut clear = vec![65_535u32; w * h];
+    for blur in blurs {
+        // (A blur in CSS spreads by half of what it is given.)
+        let spread = 0.5 * blur * AGAINST;
+        let far = ((3.0 * spread).ceil() as usize).min(reach);
+        let part = |i: usize| (-0.5 * (i as f32 / spread).powi(2)).exp();
+        let all: f32 = (1..=far).map(part).sum::<f32>() * 2.0 + 1.0;
+        // How much of a point goes to each of those around it, in 65,536ths.
+        let parts: Vec<u16> = (0..=2 * far).map(|i| (part(i.abs_diff(far)) / all * 65_536.0) as u16).collect();
+        // Across, and then down.
+        let span = wide + 2 * far;
+        let mut across = vec![0u32; span * high];
+        for (ink, row) in letter.data.chunks_exact(wide).zip(across.chunks_exact_mut(span)) {
+            for (x, &ink) in ink.iter().enumerate().filter(|(_, ink)| **ink > 0) {
+                for (to, &part) in row[x..].iter_mut().zip(&parts) {
+                    *to += u32::from(ink) * u32::from(part);
+                }
+            }
+        }
+        let across: Vec<u16> = across.iter().map(|v| (v >> 8) as u16).collect();
+        let mut sum = vec![0u32; span];
+        for y in 0..high + 2 * far {
+            sum.fill(0);
+            for from in (y.saturating_sub(2 * far)..high).take_while(|from| *from <= y) {
+                let part = parts[y - from];
+                for (sum, &ink) in sum.iter_mut().zip(&across[from * span..]) {
+                    *sum += u32::from(part) * u32::from(ink);
+                }
+            }
+            for (clear, sum) in clear[(y + reach - far) * w + reach - far..].iter_mut().zip(&sum) {
+                *clear = (*clear * (65_536 - (sum >> 16))) >> 16;
+            }
+        }
+    }
+    GlyphBitmap { w: w as u32, h: h as u32, data: clear.iter().map(|clear| ((65_535 - clear + 128) / 257) as u8).collect() }
+}
+
 /// A character of writing that runs on without spaces, where a line may
 /// break before any character.
 fn unspaced(ch: char) -> bool {
@@ -238,7 +365,7 @@ impl Fonts {
             .iter()
             .map(|data| Fallback { font: FontArc::try_from_slice(data).expect("a bundled font parses"), shaper: rustybuzz::Face::from_slice(data, 0) })
             .collect();
-        Fonts { faces: HashMap::new(), fallbacks, cache: HashMap::new(), layouts: HashMap::new() }
+        Fonts { faces: HashMap::new(), fallbacks, cache: HashMap::default(), steps: HashMap::default(), layouts: HashMap::new() }
     }
 
     /// Add a font to try for characters the bundled one lacks. Returns
@@ -251,6 +378,7 @@ impl Fonts {
             Ok(font) => {
                 self.fallbacks.push(Fallback { font: FontArc::new(font), shaper: None });
                 self.layouts.clear();
+                self.steps.clear();
                 true
             }
             Err(_) => false,
@@ -258,11 +386,7 @@ impl Fonts {
     }
 
     fn primary(&mut self, weight: u16) -> &FontRef<'static> {
-        self.faces.entry(weight).or_insert_with(|| {
-            let mut font = FontRef::try_from_slice(FONT_DATA).expect("the bundled font parses");
-            font.set_variation(b"wght", weight as f32);
-            font
-        })
+        face_at(&mut self.faces, weight)
     }
 
     /// Which font draws `ch`, and its glyph there.
@@ -280,18 +404,44 @@ impl Fonts {
         (0, id)
     }
 
-    /// Advance and kerning of a glyph. Kerning only applies within a font.
-    fn measure(&mut self, font: u8, id: GlyphId, prev: Option<(u8, GlyphId)>, size: f32, weight: u16) -> (f32, f32) {
-        let prev = prev.filter(|p| p.0 == font).map(|p| p.1);
-        match font {
-            0 => metrics(self.primary(weight), id, prev, size),
-            n => metrics(&self.fallbacks[n as usize - 1].font, id, prev, size),
+    /// A letter after the one before it on a line. Kerning only applies
+    /// within a font.
+    fn step(&mut self, before: Option<char>, ch: char, weight: u16) -> Step {
+        let key = u64::from(weight) << 42 | u64::from(before.map_or(0, u32::from)) << 21 | u64::from(u32::from(ch));
+        if let Some(step) = self.steps.get(&key) {
+            return *step;
         }
+        let (font, id) = self.resolve(ch, weight);
+        let before = before.map(|before| self.resolve(before, weight)).filter(|before| before.0 == font).map(|before| before.1);
+        let step = match font {
+            0 => step(self.primary(weight), font, id, before),
+            n => step(&self.fallbacks[n as usize - 1].font, font, id, before),
+        };
+        self.steps.insert(key, step);
+        step
     }
 
     /// The glyph's bitmap, if it has ink and is in the cache.
     pub fn bitmap(&self, key: GlyphKey) -> Option<&GlyphBitmap> {
         self.cache.get(&key).and_then(|c| c.bitmap.as_ref())
+    }
+
+    /// Have the soft shades ready that these drawn letters stand in, over a
+    /// pane of glass or on a `bare` picture, and say how far the picture of
+    /// one goes past its letter's on every side. The first frame of a page
+    /// may want a hundred, so the processor's cores share them.
+    pub fn make_shades(&mut self, of: impl Iterator<Item = GlyphKey>, bare: bool) -> i32 {
+        let (blurs, reach) = SHADES[usize::from(bare)];
+        let cache = &self.cache;
+        let mut new: HashMap<GlyphKey, Option<GlyphBitmap>> = of.map(|key| key.shade(bare)).filter(|key| !cache.contains_key(key)).map(|key| (key, None)).collect();
+        if !new.is_empty() {
+            sonora_motion::shared(new.iter_mut(), |(key, bitmap)| {
+                let letter = cache.get(&GlyphKey { shade: 0, ..*key }).and_then(|kept| kept.bitmap.as_ref());
+                *bitmap = letter.map(|letter| shaded(letter, blurs, reach));
+            });
+            self.cache.extend(new.into_iter().map(|(key, bitmap)| (key, Cached { left: 0, top: 0, bitmap })));
+        }
+        reach as i32
     }
 
     /// Drop every cached bitmap if there are too many. Call between
@@ -301,20 +451,21 @@ impl Fonts {
         if self.cache.len() > CACHE_LIMIT {
             self.cache.clear();
         }
+        if self.steps.len() > STEP_LIMIT {
+            self.steps.clear();
+        }
         if self.layouts.len() > LAYOUT_LIMIT {
             self.layouts.clear();
         }
     }
 
-    /// The glyph's bitmap is in the cache from here on.
-    fn ensure(&mut self, key: GlyphKey, id: GlyphId, size: f32) {
-        if !self.cache.contains_key(&key) {
-            let cached = match key.font {
-                0 => rasterize(self.primary(key.weight), id, size),
-                n => rasterize(&self.fallbacks[n as usize - 1].font, id, size),
-            };
-            self.cache.insert(key, cached);
-        }
+    /// The glyph's bitmap, which is in the cache from here on.
+    fn cached(&mut self, key: GlyphKey, id: GlyphId, size: f32) -> &Cached {
+        let Fonts { faces, fallbacks, cache, .. } = self;
+        cache.entry(key).or_insert_with(|| match key.font {
+            0 => rasterize(face_at(faces, key.weight), id, size),
+            n => rasterize(&fallbacks[n as usize - 1].font, id, size),
+        })
     }
 
     /// A line with shaped or right-to-left text, laid out: kept, since the
@@ -369,12 +520,12 @@ impl Fonts {
                     let chars: Vec<char> = if rtl { part.chars().rev().map(mirrored).collect() } else { part.chars().collect() };
                     let mut prev = None;
                     for ch in chars {
-                        let (font, id) = self.resolve(ch, style.weight);
-                        let (advance, kern) = self.measure(font, id, prev, size, style.weight);
+                        let step = self.step(prev, ch, style.weight);
+                        let (advance, kern) = step.at(size);
                         pen += kern;
-                        glyphs.push(Placed { font, id, x: pen, up: 0.0 });
+                        glyphs.push(Placed { font: step.font, id: step.id, x: pen, up: 0.0 });
                         pen += advance;
-                        prev = Some((font, id));
+                        prev = Some(ch);
                     }
                 }
             }
@@ -396,10 +547,9 @@ impl Fonts {
     fn width_on(&mut self, mut pen: Pen, text: &str, style: TextStyle) -> Pen {
         let (size, _) = snap(style.size);
         for ch in text.chars() {
-            let (font, id) = self.resolve(ch, style.weight);
-            let (advance, kern) = self.measure(font, id, pen.last, size, style.weight);
+            let (advance, kern) = self.step(pen.last, ch, style.weight).at(size);
             pen.x += kern + advance;
-            pen.last = Some((font, id));
+            pen.last = Some(ch);
         }
         pen
     }
@@ -415,10 +565,9 @@ impl Fonts {
         let mut x = 0.0;
         let mut prev = None;
         for (at, ch) in text.char_indices() {
-            let (font, id) = self.resolve(ch, style.weight);
-            let (advance, kern) = self.measure(font, id, prev, size, style.weight);
+            let (advance, kern) = self.step(prev, ch, style.weight).at(size);
             x += kern + advance;
-            prev = Some((font, id));
+            prev = Some(ch);
             ends.push((at + ch.len_utf8(), x));
         }
         if x <= max {
@@ -590,9 +739,8 @@ impl Fonts {
         if needs_shaping(text) {
             let layout = self.layout(text, style);
             for glyph in &layout.glyphs {
-                let key = GlyphKey { font: glyph.font, glyph: glyph.id.0, size_steps, weight };
-                self.ensure(key, glyph.id, size);
-                let cached = &self.cache[&key];
+                let key = GlyphKey { font: glyph.font, glyph: glyph.id.0, size_steps, weight, shade: 0 };
+                let cached = self.cached(key, glyph.id, size);
                 if cached.bitmap.is_some() {
                     list.cmds.push(Cmd::Glyph { x: (x + glyph.x).round() as i32 + cached.left, y: (baseline - glyph.up).round() as i32 + cached.top, key, color: style.color });
                 }
@@ -602,12 +750,11 @@ impl Fonts {
         let mut pen = 0.0f32;
         let mut prev = None;
         for ch in text.chars() {
-            let (font, id) = self.resolve(ch, weight);
-            let (advance, kern) = self.measure(font, id, prev, size, weight);
+            let step = self.step(prev, ch, weight);
+            let (advance, kern) = step.at(size);
             pen += kern;
-            let key = GlyphKey { font, glyph: id.0, size_steps, weight };
-            self.ensure(key, id, size);
-            let cached = &self.cache[&key];
+            let key = GlyphKey { font: step.font, glyph: step.id.0, size_steps, weight, shade: 0 };
+            let cached = self.cached(key, step.id, size);
             if cached.bitmap.is_some() {
                 list.cmds.push(Cmd::Glyph {
                     x: (x + pen).round() as i32 + cached.left,
@@ -617,7 +764,7 @@ impl Fonts {
                 });
             }
             pen += advance;
-            prev = Some((font, id));
+            prev = Some(ch);
         }
         pen
     }
@@ -650,20 +797,17 @@ impl Fonts {
     /// For a program that lays out text itself (a boot splash).
     pub fn glyph_of(&mut self, ch: char, style: TextStyle) -> (i32, i32, Option<&GlyphBitmap>, f32) {
         let (size, size_steps) = snap(style.size);
-        let (font, id) = self.resolve(ch, style.weight);
-        let (advance, _) = self.measure(font, id, None, size, style.weight);
-        let key = GlyphKey { font, glyph: id.0, size_steps, weight: style.weight };
-        self.ensure(key, id, size);
-        let cached = &self.cache[&key];
+        let step = self.step(None, ch, style.weight);
+        let (advance, _) = step.at(size);
+        let key = GlyphKey { font: step.font, glyph: step.id.0, size_steps, weight: style.weight, shade: 0 };
+        let cached = self.cached(key, step.id, size);
         (cached.left, cached.top, cached.bitmap.as_ref(), advance)
     }
 
     /// The kerning `draw` puts between `a` and `b`.
     pub fn kern(&mut self, a: char, b: char, style: TextStyle) -> f32 {
         let (size, _) = snap(style.size);
-        let first = self.resolve(a, style.weight);
-        let (font, id) = self.resolve(b, style.weight);
-        self.measure(font, id, Some(first), size, style.weight).1
+        self.step(Some(a), b, style.weight).at(size).1
     }
 
     /// Draw one line so that its right edge is at `right`.
@@ -692,6 +836,63 @@ mod tests {
 
     fn style(size: f32) -> TextStyle {
         TextStyle { size, weight: 400, color: Color::WHITE }
+    }
+
+    #[test]
+    fn a_shade_is_soft_and_ends_before_its_picture_does() {
+        // Blurred once, a dot keeps all of its ink.
+        let dot = GlyphBitmap { w: 1, h: 1, data: vec![255] };
+        let one = shaded(&dot, &[6.0], 7);
+        assert_eq!((one.w, one.h), (15, 15));
+        let ink: u32 = one.data.iter().map(|&v| u32::from(v)).sum();
+        assert!((230..280).contains(&ink), "{ink}");
+        // The middle of something large is as dark as can be, and the shade is
+        // the same on every side and gone at its edges.
+        let block = GlyphBitmap { w: 30, h: 30, data: vec![255; 900] };
+        for (blurs, reach) in SHADES {
+            let all = shaded(&block, blurs, reach);
+            let (w, at) = (all.w, |x: u32, y: u32| all.data[(y * all.w + x) as usize]);
+            assert!(at(w / 2, w / 2) == 255 && at(reach, w / 2) > 200, "{} {}", at(w / 2, w / 2), at(reach, w / 2));
+            for i in 0..w {
+                assert!(at(0, i) < 4, "{} at its edge", at(0, i));
+                assert!([at(i, 0), at(w - 1, i), at(i, w - 1)].iter().all(|&v| v.abs_diff(at(0, i)) <= 1));
+            }
+        }
+    }
+
+    #[test]
+    fn letters_stand_where_the_font_has_them() {
+        let mut fonts = Fonts::new();
+        for weight in [400, 550, 700] {
+            let mut face = FontRef::try_from_slice(FONT_DATA).unwrap();
+            face.set_variation(b"wght", f32::from(weight));
+            for (size, text) in [(12.0, "Window Seat, 1:50"), (13.5, "AVATAR To. We're \"LT\" Yes"), (34.0, "Ty fi Wa"), (13.5, "")] {
+                let style = TextStyle { size, weight, color: Color::WHITE };
+                let (mut pen, mut before, mut places) = (0.0f32, None, Vec::new());
+                for ch in text.chars() {
+                    let id = face.glyph_id(ch);
+                    let scale = size / face.units_per_em().unwrap();
+                    pen += before.map_or(0.0, |before| face.kern_unscaled(before, id) * scale);
+                    if ch != ' ' {
+                        places.push((id.0, pen));
+                    }
+                    pen += face.h_advance_unscaled(id) * scale;
+                    before = Some(id);
+                }
+                // The second time, all of it is kept.
+                for _ in 0..2 {
+                    assert_eq!(fonts.width(text, style), pen, "{text} at {weight}");
+                    let mut list = DrawList::default();
+                    assert_eq!(fonts.draw(&mut list, text, 7.3, 40.0, style), pen);
+                    assert_eq!(list.cmds.len(), places.len());
+                    for (cmd, (id, at)) in list.cmds.iter().zip(&places) {
+                        let Cmd::Glyph { x, key, .. } = *cmd else { panic!() };
+                        assert_eq!((key.glyph, key.weight), (*id, weight));
+                        assert_eq!(x, (7.3 + at).round() as i32 + fonts.cache[&key].left);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
