@@ -35,6 +35,9 @@ const SHEET_H: f32 = 46.0;
 /// With Home on the ring: the ring's middle across the screen (CR300's,
 /// at four fifths), and where the list beside it begins.
 const RING_AT: f32 = 152.0 * 0.8;
+fn ring_middle() -> f32 {
+    STATUS_H + (screen_h() - STATUS_H) / 2.0
+}
 const RING_LIST_AT: f32 = 244.0;
 /// Where the list begins on a page with a column at its left: a
 /// setting's words, or what a room is made of.
@@ -45,13 +48,17 @@ pub(crate) const SIDE_TEXT: f32 = 1.1;
 mod now;
 
 impl App {
+    /// Where the cover among the rooms at Home is, if that is on the screen: its
+    /// middle and half its side.
+    pub(crate) fn home_cover_place(&self) -> Option<(f32, f32, f32)> {
+        let side = if self.rings_split() { crate::ring::COVER_SPLIT } else { crate::ring::COVER };
+        (self.ring_shown() && !self.connecting_shown()).then(|| (RING_AT, ring_middle(), side / 2.0))
+    }
+
     pub fn draw(&self, list: &mut DrawList, fonts: &mut Fonts) {
         list.clear();
         list.gradient(Rect::new(0.0, 0.0, screen_w(), screen_h()), self.style().ground_top, self.style().ground_bottom);
-        // The style's backdrop: with what is drawn about the arc behind a
-        // list, without it behind anything else.
-        let behind_list = matches!(self.top(), Screen::List(_));
-        let backdrop = |index: usize| if behind_list { style::wall_id(index) } else { style::calm_id(index) };
+        let backdrop = style::calm_id;
         let index = self.worn_index();
         if let Some((frame, fade, was)) = self.motion_frame() {
             let veil = self.motion_veil();
@@ -62,6 +69,9 @@ impl App {
                 list.image(Rect::new(0.0, 0.0, screen_w(), screen_h()), was, veil);
             }
             list.image(Rect::new(0.0, 0.0, screen_w(), screen_h()), frame, fade * veil);
+            if let Some((left, k)) = self.motion_left() {
+                list.image(Rect::new(0.0, 0.0, screen_w(), screen_h()), left, k * veil);
+            }
         } else if self.images.contains(backdrop(index)) {
             list.image(Rect::new(0.0, 0.0, screen_w(), screen_h()), backdrop(index), 1.0);
         }
@@ -77,7 +87,7 @@ impl App {
         // What lies behind every page alike ends here. The rest is drawn in
         // colors that go over from the one style to the other with it.
         let style = &self.colors();
-        let ground = (list.cmds.len(), self.motion_frame().is_none().then(|| backdrop(index)).filter(|id| self.images.contains(*id)));
+        let ground = list.cmds.len();
         self.draw_veils(list, style);
 
         match self.top() {
@@ -96,9 +106,7 @@ impl App {
                 if self.ring_shown() {
                     // The ring at the left, the rooms beside it.
                     let view = self.ring_view();
-                    let area_top = crate::list::STATUS_H;
-                    let cy = area_top + (screen_h() - area_top) / 2.0;
-                    self.home.draw(list, &view, style, &self.images, RING_AT, cy, RING_LIST_AT + 12.0);
+                    self.home.draw(list, &view, style, &self.images, RING_AT, ring_middle(), RING_LIST_AT + 12.0);
                     screen.draw_from(list, fonts, style, &self.images, id, RING_LIST_AT, screen_w(), screen_h(), self.t(Key::Loading), "");
                 } else if !words.is_empty() || screen.entries.iter().any(|e| !e.say.is_empty()) {
                     // A page whose settings say what they do: the words of
@@ -179,9 +187,10 @@ impl App {
                 }
             }
         }
-        self.turn_page(list, ground);
-        self.light_arcs(list, ground.0);
-        self.glaze(list, ground.0);
+        let (ground, backdrop) = self.line_backdrop(list, ground);
+        self.turn_page(list, (ground, backdrop));
+        self.light_arcs(list, ground);
+        self.glaze(list, ground);
         self.draw_status(list, fonts, style);
 
         if !self.connecting_shown() {
@@ -205,7 +214,7 @@ impl App {
             self.draw_locked(list, fonts, style);
         }
         if style.shade > 0.0 && self.motion_frame().is_some() {
-            self.shade_type(list, fonts, style, ground.0);
+            self.shade_type(list, fonts, style, ground);
         }
         if let Some(boot) = &self.boot {
             boot.draw(list, fonts, self.setup.as_ref().map_or(0.0, |s| s.lift()));
@@ -499,6 +508,37 @@ impl App {
         if stop {
             chip(list, fonts, self.t(Key::StopAlarm), screen_h() - 14.0 - 28.0, 28.0, 13.5, self.clock_chip == 1 || !snooze);
         }
+    }
+
+    /// Change the still backdrops for those with what their styles have drawn
+    /// about a list's arc, if there is one on the page: they end at `ground` in
+    /// the list. Now Playing's own arc, at the right, has nothing about it, and
+    /// as its menu comes or goes, so does what is about the menu's. Returns
+    /// where they end now, and the one of the style that is on, if it has one.
+    fn line_backdrop(&self, list: &mut DrawList, mut ground: usize) -> (usize, Option<u64>) {
+        use crate::draw::Cmd;
+        let arc = list.cmds[ground..].iter().find_map(crate::drum::arc_of).map(|(x, ..)| x);
+        let part = if arc.is_some() { 1.0 - self.stage_share() } else { 0.0 };
+        let home = self.stage_move.is_none() && arc.is_some_and(|x| x > RING_LIST_AT);
+        let mut on = None;
+        for index in [Some(self.worn_index()), self.fading().map(|(gone, _)| gone)].into_iter().flatten() {
+            let (calm, lined) = (style::calm_id(index), if home { style::home_id(index) } else { style::wall_id(index) });
+            let Some(at) = list.cmds[..ground].iter().position(|cmd| matches!(cmd, Cmd::Image { id, .. } if *id == calm)) else { continue };
+            on = on.or(Some(calm).filter(|_| index == self.worn_index()));
+            if part == 0.0 || !self.images.contains(lined) {
+                continue;
+            }
+            let Cmd::Image { rect, id, alpha } = &mut list.cmds[at] else { continue };
+            if part == 1.0 {
+                *id = lined;
+                on = on.map(|on| if on == calm { lined } else { on });
+            } else {
+                let over = Cmd::Image { rect: *rect, id: lined, alpha: *alpha * part };
+                list.cmds.insert(at + 1, over);
+                ground += 1;
+            }
+        }
+        (ground, on)
     }
 
     /// When the page has turned since the last frame, what the last frame's

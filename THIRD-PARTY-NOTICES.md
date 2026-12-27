@@ -44,7 +44,7 @@ The names of the audio formats a soundbar reports on its TV input are looked up 
 
 ## The Y2's boot splash
 
-`devices/y2/splash/splash.c` is Y2Linux's boot splash (`tools/graphics/reborn-splash.c` in https://github.com/SchulzCode/Y2Linux, commit 133fb2e), changed to show Sonora Pocket's load screen. It is under the MIT license, Copyright (c) 2026 Y2Linux contributors, whose text is beside it in `LICENSE-Y2Linux`, and the changes to it are under the same license. The milestone names and their places on the bar in `devices/y2/splash/src/main.rs` are Y2Linux's.
+`devices/y2/splash/splash.c` is Y2Linux's boot splash (`tools/graphics/reborn-splash.c` in https://github.com/SchulzCode/Y2Linux, commit c9542cd), changed to show Sonora Pocket's load screen. It is under the MIT license, Copyright (c) 2026 Y2Linux contributors, whose text is beside it in `LICENSE-Y2Linux`, and the changes to it are under the same license. The milestone names, their places on the bar, and the codes for a start that failed in `devices/y2/splash/src/main.rs` are Y2Linux's.
 
 ## On the player
 
@@ -61,10 +61,6 @@ The runtime archive of a release holds CPython 3.13 from python-build-standalone
 ## In the owners' package
 
 `sonora-pocket-y2-VERSION.zip`, the owners' package for the Innioasis Y2, is Y2Linux's first-install release (https://github.com/SchulzCode/Y2Linux) with Sonora Pocket added to two of its images. Y2Linux's files carry their own SPDX license identifiers: the Linux kernel and its drivers are GPL-2.0, the Buildroot packages are under their own licenses, and Reborn is MIT. The package's `SOURCES.txt` names the Y2Linux release and commit it was made from; that release publishes the corresponding sources of every package in the images (Buildroot legal-info, the third-party and toolchain source archives, and the Linux archive) at https://github.com/SchulzCode/Y2Linux/releases, in the release of the version `SOURCES.txt` names. No MediaTek radio firmware is in the package.
-
-## The collector
-
-The program that adds up usage statistics (`collector/`) looks countries up in a file it makes from the [IP to Country Lite](https://db-ip.com/db/download/ip-to-country-lite) database by DB-IP, which is under the [Creative Commons Attribution 4.0 International License](https://creativecommons.org/licenses/by/4.0/). It downloads the database where it runs; no part of it is in this repository or in a release, and nothing of it goes on a player. The page that shows the totals links to DB-IP, as the license asks. The names of the countries in `collector/src/country-names.php` are from `iso3166.tab` in the IANA time zone database, which is in the public domain.
 
 ## Sonora
 

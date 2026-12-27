@@ -43,7 +43,7 @@ pub const ADDRESS: &str = "www.sonoracontroller.com";
 
 /// What the player is doing, as its system reports each step, in the order
 /// they come. The last is the app's own.
-pub const LABELS: [&str; 13] = [
+pub const LABELS: [&str; 14] = [
     "Starting system",
     "Preparing storage",
     "Setting up storage",
@@ -56,6 +56,7 @@ pub const LABELS: [&str; 13] = [
     "Starting Bluetooth",
     "Starting connectivity",
     "Starting Wi-Fi",
+    "Installing Sonora Pocket",
     "Starting Sonora Pocket",
 ];
 /// The line on the screen when the app takes it.
@@ -71,7 +72,9 @@ pub const BAR: (f32, f32, f32, f32) = (160.0, 236.0, 160.0, 3.0);
 pub const LABEL_BASELINE: f32 = 266.0;
 pub const VERSION_BASELINE: f32 = 318.0;
 pub const ADDRESS_BASELINE: f32 = 344.0;
-pub const FAILURE_BASELINES: [f32; 3] = [252.0, 280.0, 300.0];
+pub const FAILURE_BASELINES: [f32; 3] = [242.0, 268.0, 288.0];
+/// Why it could not, where the system says: one small line under those.
+pub const REASON_BASELINE: f32 = 316.0;
 
 /// A line in the middle that ends in dots, for something that is going on:
 /// the dots light up one after another, a round a second.
@@ -103,6 +106,12 @@ pub fn small_style() -> TextStyle {
 pub fn failure_styles() -> [TextStyle; 3] {
     let head = TextStyle { size: 17.0, weight: 560, color: Color::rgb(0xf6_f6_f8) };
     [head, label_style(), label_style()]
+}
+
+/// Small like the address below it, in the ink of the lines above: someone
+/// may have to read a code from it.
+pub fn reason_style() -> TextStyle {
+    TextStyle { color: Color::rgb(LABEL_RGB), ..small_style() }
 }
 
 /// The line that gives the version.
@@ -208,14 +217,18 @@ pub fn draw(list: &mut DrawList, fonts: &mut Fonts, frame: &Frame) {
     }
 }
 
-/// The screen a splash shows when the system could not start.
-pub fn draw_failure(list: &mut DrawList, fonts: &mut Fonts) {
+/// The screen a splash shows when the system could not start, with the
+/// reason if there is one.
+pub fn draw_failure(list: &mut DrawList, fonts: &mut Fonts, reason: Option<&str>) {
     let (sw, sh) = crate::screen();
     let (ox, oy) = origin();
     list.fill(Rect::new(0.0, 0.0, sw as f32, sh as f32), 0.0, GROUND);
     list.image(wordmark_rect(), WORDMARK_ID, 1.0);
     for ((line, style), baseline) in FAILURE.iter().zip(failure_styles()).zip(FAILURE_BASELINES) {
         fonts.draw_centered(list, line, ox + LAYOUT.0 / 2.0, oy + baseline, style);
+    }
+    if let Some(reason) = reason {
+        fonts.draw_centered(list, reason, ox + LAYOUT.0 / 2.0, oy + REASON_BASELINE, reason_style());
     }
 }
 

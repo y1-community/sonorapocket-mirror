@@ -14,7 +14,8 @@
 //! sight for a moment. Leaving it with Back or Home is a no.
 //!
 //! Nothing here reaches the network or the disk. The host keeps `Usage` from
-//! one start to the next, and sends `usage_report` once a week.
+//! one start to the next, and sends `usage_report` when the owner says yes
+//! and once a week from then on.
 
 use std::collections::BTreeMap;
 
@@ -220,9 +221,14 @@ impl App {
         self.usage_noted(UNDONE, at.div_euclid(86_400));
     }
 
+    /// Whether the owner lets this player be counted.
+    pub fn usage_shared(&self) -> bool {
+        self.usage.kept.as_ref().is_some_and(|k| k.share == Some(true))
+    }
+
     /// The report to send, if the owner lets this player be counted.
     pub fn usage_report(&self) -> Option<String> {
-        if self.usage.kept.as_ref()?.share != Some(true) {
+        if !self.usage_shared() {
             return None;
         }
         let mut report = Map::from_iter([("app".to_owned(), json!(APP))]);
@@ -318,8 +324,8 @@ impl App {
 
     /// The row in Advanced Settings, where there are statistics at all.
     pub(super) fn usage_row(&self) -> Option<Entry> {
-        let share = self.usage.kept.as_ref()?.share == Some(true);
-        Some(Entry::opens(self.t(Key::UsageStatistics), Kind::Usage).value(self.on_off(share)))
+        self.usage.kept.as_ref()?;
+        Some(Entry::opens(self.t(Key::UsageStatistics), Kind::Usage).value(self.on_off(self.usage_shared())))
     }
 
     /// The rows of the question, and of the page in Settings.
@@ -328,7 +334,7 @@ impl App {
         if *kind == Kind::UsageAsk {
             return vec![sent, Entry::new(self.t(Key::UsageShare), Action::Usage(true)), Entry::new(self.t(Key::UsageDontShare), Action::Usage(false))];
         }
-        let share = self.usage.kept.as_ref().is_some_and(|k| k.share == Some(true));
+        let share = self.usage_shared();
         vec![sent, Entry::new(self.t(Key::UsageCount), Action::Usage(!share)).value(self.on_off(share)).lit(share)]
     }
 
@@ -883,10 +889,10 @@ mod tests {
         }
     }
 
-    /// The collector's tests take the report in this file, so what the app
-    /// makes and what the collector accepts cannot part. After a change to
-    /// the report, run this test with SONORA_POCKET_WRITE_REPORT=1, then the
-    /// collector's tests.
+    /// The program that counts the reports is not in this repository, and is
+    /// tested with the report in this file. After a change to the report, run
+    /// this test with SONORA_POCKET_WRITE_REPORT=1, and see that the new one
+    /// is accepted there.
     #[test]
     fn the_report_is_the_one_the_collector_is_tested_with() {
         let mut app = started_on(crate::device::ALL[0], Usage { share: Some(true), ..Default::default() }, true);
@@ -900,20 +906,10 @@ mod tests {
         let mut report = report(&app);
         report["version"] = json!("0.0.5");
         let made = serde_json::to_string_pretty(&report).unwrap() + "\n";
-        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../collector/tests/pocket-report.json");
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/app/usage-report.json");
         if std::env::var_os("SONORA_POCKET_WRITE_REPORT").is_some() {
             std::fs::write(file, &made).unwrap();
         }
         assert_eq!(std::fs::read_to_string(file).unwrap_or_default(), made);
-    }
-
-    /// A report that names a player or a language the collector was not told
-    /// of is refused.
-    #[test]
-    fn the_collector_knows_every_player_and_every_language() {
-        let known = include_str!("../../../collector/apps/pocket.php");
-        for id in crate::device::ALL.iter().map(|p| p.id).chain(LOCALES) {
-            assert!(known.contains(&format!("'{id}' =>")), "add {id} to collector/apps/pocket.php");
-        }
     }
 }

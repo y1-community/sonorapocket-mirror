@@ -12,6 +12,10 @@ use crate::lanes::{Finish, Lanes};
 pub const W: f32 = 800.0;
 pub const H: f32 = 450.0;
 
+/// The middle of the wheel, off the screen to the right, which the arc of a
+/// list goes about: where a player has it on every page but Home.
+pub const WHEEL: V2 = v2(988.25, 263.75);
+
 /// Where a point of a player's screen is on Sonora's. A player shows the
 /// middle of it, as tall as Sonora's and as wide as its own shape allows
 /// (on a 4:3 screen, the middle 600 by 450).
@@ -40,13 +44,17 @@ pub struct Stage<'a> {
     pub sun: V3,
     /// The lens showing, a quiet page, music playing, how far through its song.
     pub page: [f32; 4],
-    /// Pages deep, rows the wheel has gone, the wheel's stir, a new song's moment.
+    /// Which cover a picture that is set about one is set about (1 is Now
+    /// Playing's and 0 the one at Home; a page with neither leaves it at the
+    /// last there was), rows the wheel has gone, the wheel's stir, a new song's
+    /// moment.
     pub mv: [f32; 4],
-    /// How far down its list the wheel is, 0 to 1.
+    /// Where the rows that go by under the wheel have carried it: from 0 to 1,
+    /// and halfway to begin with.
     pub place: f32,
     /// The cover on Now Playing: its middle, half its side, how much it is there.
     pub art: [f32; 4],
-    /// The same for a cover among the rooms (none on the list as it is).
+    /// The same for the cover among the rooms at Home.
     pub ring: [f32; 4],
     pub spin: f32,
     pub seed: f32,
@@ -74,6 +82,10 @@ pub struct Stage<'a> {
     pub prep: Option<Prep>,
     /// How far what is nearest has slid.
     pub pan: V2,
+    /// The wheel's middle: `WHEEL`, or, for the picture behind Home of a style
+    /// that stands still, where it is there. (One that moves stays where it is
+    /// from page to page. Those written by hand go by `WHEEL` itself.)
+    pub wheel: V2,
 }
 
 impl Stage<'_> {

@@ -1079,17 +1079,27 @@ fn the_clock_follows_the_locale() {
 
 #[test]
 fn power_settings_take_the_frame_rate_from_sixty_to_thirty_to_fifteen_and_back() {
-    let mut app = app();
-    for (row, sub) in [("Settings", "Controller Settings"), ("Controller Settings", "Power Settings"), ("Power Settings", "Maximum Frame Rate")] {
-        focus(&mut app, row);
-        keys(&mut app, &[Input::Select]);
-        assert!(titles(&app).contains(&sub), "{sub}: {:?}", titles(&app));
+    let on = |screen: f32| {
+        let mut app = app();
+        app.set_refresh(1.0 / screen);
+        for (row, sub) in [("Settings", "Controller Settings"), ("Controller Settings", "Power Settings"), ("Power Settings", "Maximum Frame Rate")] {
+            focus(&mut app, row);
+            keys(&mut app, &[Input::Select]);
+            assert!(titles(&app).contains(&sub), "{sub}: {:?}", titles(&app));
+        }
+        focus(&mut app, "Maximum Frame Rate");
+        app
+    };
+    // It says how often that screen shows a frame then, which few do exactly
+    // sixty times a second.
+    for (screen, values) in [(60.0, ["60 fps", "30 fps", "15 fps"]), (64.9, ["65 fps", "32 fps", "16 fps"])] {
+        let mut app = on(screen);
+        for (rate, value) in [60, 30, 15, 60].into_iter().zip(values.into_iter().cycle()) {
+            assert_eq!((app.settings.frame_rate, list(&app).focused().unwrap().value.as_str()), (rate, value));
+            keys(&mut app, &[Input::Select]);
+        }
     }
-    focus(&mut app, "Maximum Frame Rate");
-    for (rate, value) in [(60, "60 fps"), (30, "30 fps"), (15, "15 fps"), (60, "60 fps")] {
-        assert_eq!((app.settings.frame_rate, list(&app).focused().unwrap().value.as_str()), (rate, value));
-        keys(&mut app, &[Input::Select]);
-    }
+    let mut app = on(60.0);
     focus(&mut app, "Battery Percentage");
     for (shown, value) in [(false, "Off"), (true, "On"), (false, "Off")] {
         assert_eq!((app.settings.battery_percent, list(&app).focused().unwrap().value.as_str()), (shown, value));
@@ -1734,6 +1744,166 @@ fn covered(app: &App, fonts: &mut Fonts) -> bool {
     frame.cmds.iter().any(|cmd| matches!(cmd, crate::draw::Cmd::Image { rect, alpha, .. } if (rect.w, rect.h) == (w as f32, h as f32) && *alpha >= 1.0))
 }
 
+/// Go on for so many refreshes, the screen covered at each: how much of the
+/// picture of the page before there still was.
+fn went(app: &mut App, fonts: &mut Fonts, refreshes: usize) -> Vec<f32> {
+    let mut left = Vec::new();
+    for _ in 0..refreshes {
+        app.settle_motion();
+        app.tick(1.0 / 60.0);
+        assert!(covered(app, fonts));
+        left.push(app.motion_left().map_or(0.0, |(_, k)| k));
+    }
+    left
+}
+
+#[test]
+fn a_picture_set_about_the_cover_goes_as_its_page_does() {
+    // Long Play's record is about the cover: at Home, and on Now Playing.
+    let (mut app, mut fonts) = (wearing("long-play"), Fonts::new());
+    assert!(went(&mut app, &mut fonts, 60).iter().all(|k| *k == 0.0));
+    for (key, takes) in [(Input::Select, 9), (Input::Back, 5)] {
+        app.input(key);
+        let there = went(&mut app, &mut fonts, 40);
+        // The last picture there was goes from over the first of the new page,
+        // which is a few refreshes on its way.
+        let from = there.iter().position(|k| *k > 0.0).unwrap();
+        let left: Vec<f32> = there[from..].iter().copied().take_while(|k| *k > 0.0).collect();
+        assert!(from <= 4 && left[0] == 1.0 && left.is_sorted_by(|a, b| a >= b), "{there:?}");
+        assert_eq!(left.len(), takes, "{there:?}");
+        assert!(there[from + takes..].iter().all(|k| *k == 0.0), "{there:?}");
+    }
+    assert!(app.ring_shown());
+}
+
+#[test]
+fn pages_leave_a_picture_where_it_is() {
+    let (mut app, mut fonts) = (wearing("warp"), Fonts::new());
+    let at = |app: &App| app.motion.as_ref().unwrap().pan();
+    focus(&mut app, "Settings");
+    went(&mut app, &mut fonts, 120);
+    let was = at(&app);
+    assert!(was.1 != 0.0, "the wheel has gone by some rows");
+    // Into a list and further, and back out: what is not about a cover goes on
+    // as it was.
+    for key in [Input::Select, Input::Select, Input::Back, Input::Back] {
+        app.input(key);
+        assert!(went(&mut app, &mut fonts, 60).iter().all(|k| *k == 0.0));
+        assert_eq!(at(&app), was);
+    }
+    app.input(Input::WheelCounterclockwise);
+    went(&mut app, &mut fonts, 120);
+    assert!((at(&app).1 - was.1).abs() > 1.0);
+}
+
+#[test]
+fn a_still_styles_seam_lies_along_the_arc_there_is() {
+    use crate::style::{calm_id, home_id, wall_id};
+    let mut fonts = Fonts::new();
+    // Denim's seam goes where there is no list; Oxblood's is part of the
+    // picture, and stays where lists have it.
+    for id in ["denim", "oxblood"] {
+        let mut app = app();
+        let style = style_of(id);
+        app.settings.style = style;
+        app.refresh(|_| false);
+        let mut behind = |app: &mut App, refreshes: usize| -> Vec<(u64, f32)> {
+            (0..refreshes).for_each(|_| { app.tick(1.0 / 60.0); });
+            let mut frame = DrawList::default();
+            app.draw(&mut frame, &mut fonts);
+            let known = [calm_id(style), wall_id(style), home_id(style)];
+            frame.cmds.iter().filter_map(|cmd| match cmd {
+                crate::draw::Cmd::Image { id, alpha, .. } if known.contains(id) => Some((*id, *alpha)),
+                _ => None,
+            }).collect()
+        };
+        assert_eq!(behind(&mut app, 30), [(home_id(style), 1.0)], "{id}");
+        // On Now Playing there is no list; with its menu one comes in.
+        app.input(Input::Select);
+        behind(&mut app, 1);
+        let going = behind(&mut app, 4);
+        assert!(going.len() == 2 && going[0] == (calm_id(style), 1.0) && going[1].0 == home_id(style) && going[1].1 < 1.0, "{id}: {going:?}");
+        assert_eq!(behind(&mut app, 30), [(calm_id(style), 1.0)], "{id}");
+        app.input(Input::Select);
+        let coming = behind(&mut app, 4);
+        if id == "denim" {
+            assert!(coming.len() == 2 && coming[1].0 == wall_id(style) && (0.01..0.99).contains(&coming[1].1), "{coming:?}");
+            assert_eq!(behind(&mut app, 60), [(wall_id(style), 1.0)]);
+        } else {
+            assert_eq!(coming, [(calm_id(style), 1.0)]);
+            assert_eq!(behind(&mut app, 60), [(calm_id(style), 1.0)]);
+        }
+    }
+}
+
+/// Where the wheel is that the arc on a page goes about, if it has one.
+fn wheel(app: &App, fonts: &mut Fonts) -> Option<(f32, f32)> {
+    let mut frame = DrawList::default();
+    app.draw(&mut frame, fonts);
+    frame.cmds.iter().find_map(crate::drum::arc_of).map(|(x, y, _)| (x + crate::drum::RAIL_R, y))
+}
+
+#[test]
+fn lists_have_their_arc_where_the_pictures_behind_them_do() {
+    use crate::style::{WHEEL_HOME, WHEEL_WALL};
+    let mut fonts = Fonts::new();
+    let mut hold = |app: &App, drawn: (f32, f32), page: &str| {
+        let (x, y) = wheel(app, &mut fonts).expect(page);
+        assert!((x - drawn.0).abs() < 0.05 && (y - drawn.1).abs() < 0.05, "{page}: about {x}, {y}, and drawn for {drawn:?}");
+    };
+    hold(&app(), WHEEL_HOME, "Home");
+    for kind in [
+        Kind::NowMenu,
+        Kind::Queue,
+        Kind::Mixer,
+        Kind::Music,
+        Kind::Favorites,
+        Kind::LibraryRoot,
+        Kind::Browse("A:ALBUM".into()),
+        Kind::Grouping,
+        Kind::Alarms,
+        Kind::Scenes,
+        Kind::Settings,
+        Kind::Styles,
+        Kind::StyleGroup(0),
+        Kind::Controller,
+        Kind::ControllerAdvanced,
+        Kind::PowerMenu,
+        Kind::PowerAsk(true),
+        Kind::Wifi,
+        Kind::Languages,
+        Kind::Updates,
+        Kind::RoomList(false),
+        Kind::RoomSetup("A".into()),
+        Kind::FmRadio,
+    ] {
+        let page = format!("{kind:?}");
+        let mut app = app();
+        app.act(Action::Open(kind, "A title".into()), Kind::Rooms);
+        hold(&app, WHEEL_WALL, &page);
+    }
+    // Those that move are the same behind every page, and go by a list's.
+    let at = sonora_motion::to_sonora(crate::screen(), WHEEL_WALL.0, WHEEL_WALL.1);
+    assert!((at.x - sonora_motion::WHEEL.x).abs() < 0.05 && (at.y - sonora_motion::WHEEL.y).abs() < 0.05);
+}
+
+#[test]
+fn a_seam_is_as_far_from_the_arc_all_the_way_along_it() {
+    use crate::style::{ALL, WHEEL_HOME, WHEEL_WALL, decode};
+    // The first of Racing Green's gold lines is 6 of Sonora's units inside it.
+    let style = &ALL[style_of("racing-green")];
+    for (picture, wheel) in [(style.wall, WHEEL_WALL), (style.home, WHEEL_HOME)] {
+        let image = decode(picture.unwrap()).unwrap();
+        let light = |x: usize, y: usize| image.rgba[(y * 480 + x) * 4..][..3].iter().map(|v| *v as i32).sum::<i32>();
+        for y in (4..356).step_by(8) {
+            // Where it is lighter than on both sides by the most.
+            let x = (104..476).max_by_key(|x| 2 * light(*x, y) - light(x - 4, y) - light(x + 4, y)).unwrap();
+            let within = crate::drum::RAIL_R - (x as f32 + 0.5 - wheel.0).hypot(y as f32 + 0.5 - wheel.1);
+            assert!((within - 6.0 * 0.8).abs() < 1.0, "{within} at {x}, {y}");
+        }
+    }
+}
+
 #[test]
 fn a_style_stays_on_until_the_next_is_ready() {
     let (mut app, mut fonts) = (among_styles("running-neon"), Fonts::new());
@@ -2013,13 +2183,16 @@ fn the_screen_is_drawn_no_more_often_than_what_moves_on_it_needs() {
         app
     };
     // On a page where nothing else moves, a still style draws nothing, a
-    // slow picture only for its fade and the light on the arc, and a quick
-    // one as often as the screen can.
+    // slow picture only for its fade and the light on the arc, a quick one for
+    // each of its frames, and one that is quick to draw too as often as the
+    // screen can.
     assert_eq!(four_seconds(&mut app("basic-black")).1, 0);
-    let (_, slow) = four_seconds(&mut app("midnight-silk"));
+    let (_, slow) = four_seconds(&mut app("cumulus"));
     assert!((30..=80).contains(&slow), "{slow}");
     let (_, quick) = four_seconds(&mut app("swell"));
-    assert!(quick >= 200, "{quick}");
+    assert!((110..=130).contains(&quick), "{quick}");
+    let (_, quickest) = four_seconds(&mut app("warp"));
+    assert!(quickest >= 235, "{quickest}");
     // Home, where a room plays: its halo and bars.
     let mut home = app("basic-black");
     keys(&mut home, &[Input::Back]);
@@ -2029,36 +2202,61 @@ fn the_screen_is_drawn_no_more_often_than_what_moves_on_it_needs() {
 }
 
 #[test]
-fn a_picture_moves_on_evenly_however_unevenly_its_frames_get_done() {
-    let mut app = app();
-    app.settings.style = crate::style::ALL.iter().position(|s| s.id == "swell").unwrap();
-    app.draw_motion_apart(2);
-    app.refresh(|_| false);
-    (0..3).for_each(|_| { app.tick(1.0 / 60.0); });
-    // How far the picture on the screen has got: the times between the frames
-    // that are all the way in, and as much of the newest as has faded in.
-    let (mut count, mut base, mut shown, mut still, mut quick) = (0, 0.0, 0.0f32, 0, 0);
-    let mut dice = 12345u32;
-    for i in 0..1200 {
-        // A frame is done at two in five of the drawings, in no order.
-        dice = dice.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-        if (dice >> 16) % 5 < 2 {
-            app.settle_motion();
-        }
-        let before = app.motion_pace().unwrap().1;
-        app.tick(1.0 / 60.0);
-        let (now, period) = app.motion_pace().unwrap();
-        base += if now > count { before } else { 0.0 };
-        count = now;
-        let at = base + app.motion_frame().unwrap().1 * period;
-        if i >= 120 {
-            still += (at - shown < 0.5 / 60.0) as usize;
-            quick += (at - shown > 1.5 / 60.0) as usize;
-        }
-        shown = at;
+fn a_pictures_frames_are_whole_drawings_apart() {
+    // How many refreshes of the screen lie between those of a picture that
+    // can wait so long, and has to, at each of the frame rates.
+    for screen in [60.0, 64.9] {
+        let apart = |wait: f32, least: f32| [60, 30, 15].map(|rate| (crate::app::motion_gap(Some(wait), least, rate, 1.0 / screen).unwrap() * screen).round() as i32);
+        // One that is quick to draw comes with each drawing, and the others
+        // with each second or third.
+        assert_eq!(apart(0.01, 0.0), [1, 2, 4]);
+        assert_eq!(apart(0.01, 0.03), [2, 4, 8]);
+        assert_eq!(apart(0.01, 0.046), [3, 6, 12]);
+        // One that moves slowly, no more often than it needs.
+        assert_eq!(apart(0.125, 0.03)[0], (0.125 * screen + 0.1) as i32);
+        assert!(apart(1.0, 0.0).iter().all(|&n| (60..=65).contains(&n)));
     }
-    // (Shown as each is done, it stood still 338 times and jumped 145 times.)
-    assert!(count > 200 && still < 100 && quick < 10, "{count} frames, still {still} times and quick {quick} times of 1080");
+    // The sooner the better, but for one who saves the battery.
+    assert_eq!(crate::app::motion_gap(None, 0.03, 60, 1.0 / 60.0), None);
+    assert!(crate::app::motion_gap(None, 0.03, 30, 1.0 / 60.0).is_some());
+}
+
+#[test]
+fn a_picture_moves_on_evenly_however_unevenly_its_frames_get_done() {
+    // One whose frames are shown whole, at every second refresh of the
+    // player's screen, and one whose frames fade in over three.
+    const REFRESH: f32 = 0.0154;
+    for (id, each) in [("swell", 2), ("linked-rings", 3)] {
+        let mut app = app();
+        app.settings.style = crate::style::ALL.iter().position(|s| s.id == id).unwrap();
+        app.set_refresh(REFRESH);
+        app.draw_motion_apart(2);
+        app.refresh(|_| false);
+        (0..3).for_each(|_| { app.tick(REFRESH); });
+        let frames = app.motion_pace().unwrap().0;
+        let mut dice = 12345u32;
+        // How far the picture on the screen is behind the clock, in refreshes.
+        // (One shown whole stands still at every other of them: what counts
+        // is the least of two.)
+        let mut behind = Vec::new();
+        for i in 0..1200 {
+            // A frame is done one refresh after it was asked for, or two, in
+            // no order, and now and then takes longer.
+            dice = dice.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            if (dice >> 16) % 20 < 13 {
+                app.settle_motion();
+            }
+            app.tick(REFRESH);
+            behind.push(i as f32 - app.motion_got() / REFRESH);
+        }
+        let frames = app.motion_pace().unwrap().0 - frames;
+        let behind: Vec<f32> = behind.windows(2).map(|two| two[0].min(two[1])).collect();
+        let uneven = behind.windows(2).filter(|two| (two[1] - two[0]).abs() > 0.3).count();
+        let most = behind.iter().copied().fold(0.0, f32::max);
+        // (One frame in eight is too late for its turn at every second
+        // refresh, and one in 23 for each third one.)
+        assert!(frames as usize * each >= 1100 && uneven <= 45 && most < 20.0, "{id}: {frames} frames, uneven {uneven} times, behind by {most} at most");
+    }
 }
 
 #[test]

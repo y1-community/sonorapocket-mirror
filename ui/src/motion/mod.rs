@@ -77,6 +77,12 @@ pub fn to_sonora(x: f32, y: f32) -> V2 {
     sonora_motion::to_sonora(crate::screen(), x, y)
 }
 
+/// The same for a cover: its middle and half its side.
+fn on_sonoras((x, y, r): (f32, f32, f32)) -> (f32, f32, f32) {
+    let at = to_sonora(x, y);
+    (at.x, at.y, r / scale())
+}
+
 /// The names the frames of a picture are kept under, in turn.
 pub const FRAME_ID: u64 = 0x4d4f_5449_4f4e_0000;
 /// The light on the arc's rim (`Engine::glint`).
@@ -86,20 +92,22 @@ pub const GONE_ID: u64 = FRAME_ID + 9;
 
 /// How much of a new frame may fade in over the last one from one drawing of
 /// the screen to the next, 0 to 1, before anyone could see it go in steps: no
-/// more than one point in a hundred may change by more than 2 of 255, and one
-/// in a thousand by more than 4. For a slow picture that is a few drawings a
-/// second instead of sixty, and drawing the screen is most of what it costs.
+/// more than one point in a hundred may change by more than 2 of 255, one in a
+/// thousand by more than 4, and one in eight thousand by more than 20, which
+/// is a light so small that it is no more than a dozen or two of them, but
+/// bright. For a slow picture that is a few drawings a second instead of sixty,
+/// and drawing the screen is most of what it costs.
 pub fn fade_step(was: &Image, now: &Image) -> f32 {
     if (was.w, was.h) != (now.w, now.h) {
         return 0.0;
     }
     let mut far = [0u32; 256];
-    // One point in seven of every third row is enough to tell, in other
+    // One point in three of every third row is enough to tell, in other
     // columns each time.
     let mut looked = 0;
     let long = now.w as usize * 4;
     for (y, (was, now)) in was.rgba.chunks_exact(long).zip(now.rgba.chunks_exact(long)).enumerate().step_by(3) {
-        for (a, b) in was.chunks_exact(4).zip(now.chunks_exact(4)).skip(y % 7).step_by(7) {
+        for (a, b) in was.chunks_exact(4).zip(now.chunks_exact(4)).skip(y / 3 % 3).step_by(3) {
             far[a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2])) as usize] += 1;
             looked += 1;
         }
@@ -108,7 +116,7 @@ pub fn fade_step(was: &Image, now: &Image) -> f32 {
         let mut left = 0;
         (1..256).rev().find(|&n| { left += far[n]; left > looked / share }).unwrap_or(1) as f32
     };
-    (2.0 / beyond(100)).min(4.0 / beyond(1000)).min(1.0)
+    (2.0 / beyond(100)).min(4.0 / beyond(1000)).min(20.0 / beyond(8000)).min(1.0)
 }
 
 /// How much light (linear) a screen makes of a byte.
@@ -123,7 +131,13 @@ const RPM: f32 = 100.0 / 3.0;
 const OVER_S: f32 = 1.4;
 const HUE_S: f32 = 0.55;
 const SLOW_S: f32 = 0.6;
-const RING_R: f32 = 74.0;
+/// Where the cover at Home is, in Sonora's points, until that is told.
+const RING: (f32, f32, f32) = (252.0, 243.0, 74.0);
+/// How far a row carries the picture, as an angle: a quarter turn brings it to
+/// the end of its way. And how many rows it lets the list get ahead, however
+/// fast that goes by.
+const SWAY: f32 = 1.0 / 15.0;
+const LEASH: f32 = 3.0;
 const WRAP: f32 = 4.0 * 3600.0;
 const FIGURES: u32 = 5;
 
@@ -174,11 +188,11 @@ pub struct Want {
     pub lens: bool,
     /// A page of words (typing).
     pub quiet: bool,
-    pub depth: f32,
-    pub place: f32,
     /// Where the cover stands on Now Playing, in the player's own pixels:
     /// its middle and half its side.
     pub art: Option<(f32, f32, f32)>,
+    /// The same for the cover among the rooms at Home.
+    pub ring: Option<(f32, f32, f32)>,
     pub playing: bool,
     /// How far through its song (0 to 1) and how fast that grows a second.
     pub song: Option<(f32, f32)>,
@@ -355,9 +369,9 @@ pub fn number_of(text: &str) -> f32 {
     (h % 99_991) as f32 / 99.991
 }
 
-/// How far a record stands out of its sleeve, in Sonora's points.
-fn sleeved(art: Option<f32>) -> f32 {
-    let Some(r) = art else { return 0.0 };
+/// How far a record stands out of its sleeve, a cover that reaches so far from
+/// its middle, in Sonora's points.
+fn sleeved(r: f32) -> f32 {
     let big = ((r - 84.0) / 66.0).clamp(0.0, 1.0);
     r * (0.94 - 0.66 * big * big * (3.0 - 2.0 * big))
 }
@@ -383,15 +397,21 @@ pub struct Engine {
     playing: f32,
     progress: f32,
     toward: f32,
-    depth: f32,
     rows: f32,
     want_rows: f32,
-    place: f32,
+    gone: f32,
+    want_gone: f32,
     stir: f32,
     moment: f32,
-    art: f32,
     out: f32,
+    // The covers, on Now Playing and at Home: where each is, or was when it was
+    // last on the page, and whether it is there (0 or 1); and which of them a
+    // picture that is set about one is set about, 1 for Now Playing's.
+    art: f32,
     at: (f32, f32, f32),
+    ring: f32,
+    ring_at: (f32, f32, f32),
+    about: f32,
     // The six colors, wanted and shown; the cover as a field, wanted and
     // shown; the cover itself, and the one before it.
     colors: [V3; 6],
@@ -436,10 +456,8 @@ impl Engine {
     /// it is going (`art`, as `Want` has it).
     pub fn sleeve(&mut self, art: Option<(f32, f32, f32)>) {
         self.out = 0.0;
-        if let Some((x, y, r)) = art {
-            let at = to_sonora(x, y);
-            self.at = (at.x, at.y, r / scale());
-            self.art = 1.0;
+        if let Some(art) = art {
+            (self.at, self.art, self.about) = (on_sonoras(art), 1.0, 1.0);
         }
     }
 
@@ -539,18 +557,15 @@ impl Engine {
 
     /// Go on from where another style's picture had got to, as Sonora's
     /// does: one clock runs through every style in motion, so what goes by
-    /// it (the light on the arc, a wave) does not start over. Where the
-    /// page and the wheel move it to is not taken along: choosing a style
-    /// also closes its page, and the picture would slide after it.
+    /// it (the light on the arc, a wave) does not start over, and neither does
+    /// what the wheel has moved, or the cover it was set about.
     pub fn go_on_from(&mut self, was: &Engine) {
-        self.clock = was.clock;
-        self.spin = was.spin;
-        self.rows = was.rows;
-        self.want_rows = was.want_rows;
-        self.tune = was.tune;
+        (self.clock, self.spin, self.tune) = (was.clock, was.spin, was.tune);
+        (self.rows, self.want_rows, self.gone, self.want_gone) = (was.rows, was.want_rows, was.gone, was.want_gone);
+        (self.about, self.at, self.ring_at, self.out) = (was.about, was.at, was.ring_at, was.out);
     }
 
-    /// How far the picture is moved over, by the page and the wheel's place.
+    /// How far the picture is moved over, by the rows gone by.
     #[cfg(test)]
     pub(crate) fn pan(&self) -> (f32, f32) {
         let pan = self.stage(crate::screen(), false).pan;
@@ -587,15 +602,18 @@ impl Engine {
             playing: 0.0,
             progress: 0.5,
             toward: 0.5,
-            depth: 0.0,
             rows: 0.0,
             want_rows: 0.0,
-            place: 0.0,
+            gone: 0.0,
+            want_gone: 0.0,
             stir: 0.0,
             moment: 0.0,
-            art: 0.0,
             out: 0.0,
+            art: 0.0,
             at: (110.0, 132.0, 84.0),
+            ring: 0.0,
+            ring_at: RING,
+            about: 0.0,
             colors: [V3::default(); 6],
             shown_colors: [V3::default(); 6],
             field: Vec::new(),
@@ -692,37 +710,80 @@ impl Engine {
         self.stir = (self.stir + 0.3 * n.abs() as f32).min(1.0);
     }
 
-    /// Where the page, the wheel, the song, and the cover have it: what moves
-    /// it besides its clock.
-    fn places(&self) -> [f32; 6] {
-        [self.depth, self.place, self.rows, self.stir, self.progress, self.art]
+    /// Rows of a list went by under the wheel: how many, and which way. They
+    /// carry the picture to one end of its way and back again, so that every row
+    /// moves it, however long the list. Nothing else slides it: a page that
+    /// opens or closes leaves it where it is, whatever row it begins on.
+    pub fn pass(&mut self, rows: i32) {
+        self.want_gone = (self.want_gone + rows as f32).clamp(self.gone - LEASH, self.gone + LEASH);
+    }
+
+    /// Where the rows gone by have carried it, from 0 to 1.
+    fn place(&self) -> f32 {
+        0.5 + 0.5 * (self.gone * SWAY).sin()
+    }
+
+    /// Where the wheel, the song, and the cover have it: what moves it besides
+    /// its clock.
+    fn places(&self) -> [f32; 7] {
+        let cover = |ring: f32, at: f32| ring + (at - ring) * self.about;
+        let ((x, y, r), at) = (self.ring_at, self.at);
+        [self.place(), self.rows, self.stir, self.progress, cover(x, at.0), cover(y, at.1), cover(r, at.2)]
+    }
+
+    /// Whether a page has the picture otherwise than the last did, at once, and
+    /// not a little more at each frame: by the cover it has or lacks, on Now
+    /// Playing for them all, and at Home for those with something at it; and
+    /// for those set about a cover, by which it is.
+    pub fn set_otherwise(&self, want: &Want) -> bool {
+        use sonora_motion::paces::{about_a_cover, at_home};
+        let (name, there) = (self.motion.picture, |cover: Option<_>| cover.is_some() as u8 as f32);
+        self.art != there(want.art)
+            || self.ring != there(want.ring) && (self.motion.rings > 0.0 || at_home(name))
+            || (want.art.is_some() || want.ring.is_some()) && self.about != there(want.art) && about_a_cover(name)
+    }
+
+    /// Begin the frame that is drawn a few rows at a time (`work`) again.
+    pub fn start_over(&mut self) {
+        self.drawing = None;
     }
 
     /// Go on by `dt` seconds toward what is wanted.
     pub fn step(&mut self, dt: f32, want: &Want) {
         self.lens = ease(self.lens, want.lens as u8 as f32, dt, 0.09);
         self.playing = ease(self.playing, want.playing as u8 as f32, dt, 0.7);
-        let art = want.art.map(|(x, y, r)| {
-            let at = to_sonora(x, y);
-            (at.x, at.y, r / scale())
-        });
-        if let Some(at) = art {
-            self.at = at;
+        let (mut was, still) = (self.places(), self.fresh || self.set_otherwise(want));
+        // A cover is where the page has it, and there or not, at once: a page
+        // that brings it or takes it away fades over the one before it, and
+        // the picture with it. One that moves on its page is moved by that, a
+        // little at each frame.
+        let (art, ring) = (want.art.map(on_sonoras), want.ring.map(on_sonoras));
+        (self.art, self.ring) = (art.is_some() as u8 as f32, ring.is_some() as u8 as f32);
+        (self.at, self.ring_at) = (art.unwrap_or(self.at), ring.unwrap_or(self.ring_at));
+        // A page with neither leaves a picture that is set about one, and a
+        // record that is out of it, as they were.
+        if art.is_some() || ring.is_some() {
+            self.about = self.art;
         }
+        self.out = match (art, ring) {
+            (Some((.., r)), _) => ease(self.out, sleeved(r), dt, SLOW_S),
+            (None, Some(_)) => 0.0,
+            _ => self.out,
+        };
         if self.fresh {
             // Still so until there is a song to be somewhere in.
             self.fresh = want.waiting;
-            (self.lens, self.playing, self.depth, self.place) = (want.lens as u8 as f32, want.playing as u8 as f32, want.depth, want.place);
-            (self.art, self.out, self.rows) = (art.is_some() as u8 as f32, sleeved(art.map(|a| a.2)), self.want_rows);
+            (self.lens, self.playing) = (want.lens as u8 as f32, want.playing as u8 as f32);
+            (self.rows, self.gone, self.out) = (self.want_rows, self.want_gone, art.map_or(self.out, |(.., r)| sleeved(r)));
             self.toward = want.song.map_or(0.5, |(at, _)| at.clamp(0.0, 1.0));
             self.progress = self.toward;
         }
-        let was = self.places();
-        self.art = ease(self.art, art.is_some() as u8 as f32, dt, if art.is_some() { 0.32 } else { 0.14 });
-        self.out = ease(self.out, sleeved(art.map(|a| a.2)), dt, if art.is_some() { SLOW_S } else { 0.14 });
-        self.depth = ease(self.depth, want.depth, dt, 0.42);
+        if still {
+            // (That is no movement.)
+            was = self.places();
+        }
         self.rows = ease(self.rows, self.want_rows, dt, 0.3);
-        self.place = ease(self.place, want.place, dt, 0.42);
+        self.gone = ease(self.gone, self.want_gone, dt, 0.2);
         self.stir = ease(self.stir, 0.0, dt, 1.1);
         self.moment = (self.moment - dt / 5.0).max(0.0);
         let at = want.song.map_or(0.5, |(at, _)| at.clamp(0.0, 1.0));
@@ -758,17 +819,16 @@ impl Engine {
         if dt > 0.0 {
             let now = self.places();
             let [rows, stir, song, cover] = sonora_motion::paces::moved(self.motion.picture);
-            let far = [26.0, 140.0, rows, stir, song, cover];
+            let far = [140.0, rows, stir, song, cover, cover, cover];
             self.speed = (0..far.len()).map(|n| (now[n] - was[n]).abs() * far[n]).sum::<f32>() * scale() / dt;
         }
         // Whether all else is where it is wanted, near enough that the
         // picture would not show the difference.
         let there = |now: f32, to: f32, near: f32| (now - to).abs() < near;
-        let art_there = there(self.art, art.is_some() as u8 as f32, 0.01);
         self.stirred = !there(self.lens, want.lens as u8 as f32, 0.01)
             || self.tune.2 < 1.0 && sonora_motion::paces::has_figures(self.motion.picture)
-            || self.sleeves() && !(art_there && there(self.out, sleeved(art.map(|a| a.2)), 0.5));
-        self.changing = !(art_there && there(self.playing, want.playing as u8 as f32, 0.02) && self.stir < 0.02 && self.moment == 0.0 && self.over == 1.0 && self.off < 1.0 / 255.0);
+            || self.sleeves() && art.is_some_and(|(.., r)| !there(self.out, sleeved(r), 0.5));
+        self.changing = !(there(self.playing, want.playing as u8 as f32, 0.02) && self.stir < 0.02 && self.moment == 0.0 && self.over == 1.0 && self.off < 1.0 / 255.0);
         self.spin = (self.spin + dt * self.playing * RPM * (TAU / 60.0)) % TAU;
         if self.clock > WRAP {
             self.clock = 60.0;
@@ -784,10 +844,10 @@ impl Engine {
             hours: self.hours,
             sun: self.sun,
             page: [self.lens, quiet as u8 as f32, self.playing, self.progress],
-            mv: [self.depth, self.rows, self.stir, self.moment],
-            place: self.place,
+            mv: [self.about, self.rows, self.stir, self.moment],
+            place: self.place(),
             art: [self.at.0, self.at.1, self.at.2, self.art],
-            ring: [152.0, 243.0, RING_R, 0.0],
+            ring: [self.ring_at.0, self.ring_at.1, self.ring_at.2, self.ring],
             spin: self.spin,
             seed: self.seed,
             tune: [self.tune.0 as f32, self.tune.1 as f32, self.tune.2, 0.0],
@@ -806,7 +866,8 @@ impl Engine {
             gray: self.map.as_deref(),
             photo_on: if self.photo.px.is_empty() && self.map.is_none() { 0.0 } else { 1.0 },
             prep: None,
-            pan: v2(self.depth * 26.0, 70.0 * (2.0 * self.place - 1.0)),
+            pan: v2(0.0, 70.0 * (2.0 * self.place() - 1.0)),
+            wheel: sonora_motion::WHEEL,
         }
     }
 
@@ -815,13 +876,22 @@ impl Engine {
     /// went on: no longer than what the wheel or the page moves takes to go
     /// half a pixel. None while that is quick: then the sooner the better.
     pub fn wait(&self) -> Option<f32> {
-        const LEAST: f32 = 1.0 / 20.0;
         const MOST: f32 = 1.0 / 3.0;
         /// While its light and colors change.
         const CHANGING: f32 = 1.0 / 10.0;
-        let clock = (sonora_motion::paces::of(self.motion.picture) / self.rate).clamp(LEAST, if self.changing { CHANGING } else { MOST });
+        /// While a record turns, by the music and not by the clock, as it is
+        /// at its full speed.
+        const TURNING: f32 = 1.0 / 60.0;
+        let turning = if sonora_motion::paces::turns(self.motion.picture) { TURNING / self.playing.max(0.01) } else { MOST };
+        let clock = (sonora_motion::paces::of(self.motion.picture) / self.rate).min(turning).min(if self.changing { CHANGING } else { MOST });
         let moved = 0.5 / self.speed.max(0.1);
         (!self.stirred && moved >= 1.0 / 60.0).then(|| clock.min(moved))
+    }
+
+    /// The least time from one frame to the next, however quickly the picture
+    /// moves by itself, in seconds: what a player can bear.
+    pub fn least(&self) -> f32 {
+        sonora_motion::paces::least(self.motion.picture)
     }
 
     /// How many points across and down a frame is made of, for a screen
@@ -942,9 +1012,9 @@ mod tests {
         for _ in 0..5 {
             engine.step(0.016, &Want { waiting: true, ..Default::default() });
         }
-        engine.step(0.016, &Want { song: Some((0.9, 0.0)), place: 0.6, ..Default::default() });
-        assert!((engine.progress - 0.9).abs() < 1e-3 && (engine.place - 0.6).abs() < 1e-3);
-        engine.step(0.016, &Want { song: Some((0.1, 0.0)), place: 0.6, ..Default::default() });
+        engine.step(0.016, &Want { song: Some((0.9, 0.0)), ..Default::default() });
+        assert!((engine.progress - 0.9).abs() < 1e-3);
+        engine.step(0.016, &Want { song: Some((0.1, 0.0)), ..Default::default() });
         assert!(engine.progress > 0.85);
     }
 
@@ -954,35 +1024,86 @@ mod tests {
     fn everything_arrives() {
         let style = |id: &str| crate::style::ALL[crate::style::index_of(id).unwrap()].motion.unwrap();
         let mut engine = Engine::new(style("ink-wash"), true, 0, "a day").unwrap();
-        let home = Want { lens: true, art: Some((121.0, 194.0, 59.0)), song: Some((0.4, 0.0)), playing: true, ..Default::default() };
-        let now = Want { lens: false, depth: 1.0, place: 0.7, art: Some((130.0, 158.0, 110.0)), ..home };
+        let home = Want { lens: true, ring: Some((121.0, 194.0, 59.0)), song: Some((0.4, 0.0)), playing: true, ..Default::default() };
+        let now = Want { lens: false, ring: None, art: Some((130.0, 158.0, 110.0)), ..home };
         for want in [&home, &now, &home] {
             engine.turn(3);
+            engine.pass(3);
             (0..300).for_each(|_| engine.step(1.0 / 60.0, want));
             let was = engine.stage((48, 36), false);
-            let was = (was.page, was.place, was.pan, was.art, was.look, was.c, was.cover_look, was.mv[0], was.mv[1]);
+            let was = (was.page, was.place, was.pan, was.art, was.ring, was.look, was.c, was.cover_look, was.mv[0], was.mv[1]);
             engine.step(1.0 / 60.0, want);
             let is = engine.stage((48, 36), false);
-            assert_eq!(was, (is.page, is.place, is.pan, is.art, is.look, is.c, is.cover_look, is.mv[0], is.mv[1]));
+            assert_eq!(was, (is.page, is.place, is.pan, is.art, is.ring, is.look, is.c, is.cover_look, is.mv[0], is.mv[1]));
         }
     }
 
-    /// A style chosen in the middle of a list is where it belongs in its
-    /// first frame, though the page it was chosen on has closed.
+    /// The rows that go by under the wheel move a picture, to one end of its way
+    /// and back again however many they are, and nothing else does: not a page
+    /// that opens or closes, and not another style, which is where the one before
+    /// it was in its first frame.
     #[test]
-    fn a_style_begins_where_the_screen_is() {
+    fn only_rows_that_go_by_slide_a_picture() {
         let style = |id: &str| crate::style::ALL[crate::style::index_of(id).unwrap()].motion.unwrap();
-        let want = Want { lens: true, depth: 4.0, place: 0.7, ..Default::default() };
+        let (home, now) = (Some((121.6, 194.0, 59.0)), Some((130.0, 158.0, 110.0)));
         let mut first = Engine::new(style("lava"), false, 0, "a day").unwrap();
-        first.step(0.016, &want);
-        let there = first.pan();
-        assert!((there.0 - 104.0).abs() < 0.1 && (there.1 - 28.0).abs() < 0.1, "{there:?}");
+        let steps = |engine: &mut Engine, want: &Want| (0..120).for_each(|_| engine.step(0.016, want));
+        for want in [Want { lens: true, ring: home, ..Default::default() }, Want { lens: true, ..Default::default() }, Want { art: now, ..Default::default() }, Want { quiet: true, ..Default::default() }] {
+            steps(&mut first, &want);
+            assert_eq!(first.pan(), (0.0, 0.0), "{want:?}");
+        }
+        // A row at a time; and a list that goes by faster than it can follow
+        // is no more than a few rows ahead of it.
+        let want = Want { lens: true, ..Default::default() };
+        first.pass(1);
+        steps(&mut first, &want);
+        assert!((first.pan().1 - 70.0 * SWAY.sin()).abs() < 0.1, "{:?}", first.pan());
+        first.pass(40);
+        steps(&mut first, &want);
+        assert!((first.pan().1 - 70.0 * (4.0 * SWAY).sin()).abs() < 0.1, "{:?}", first.pan());
+        let mut most = 0.0f32;
+        for _ in 0..200 {
+            first.pass(1);
+            (0..20).for_each(|_| first.step(0.016, &want));
+            most = most.max(first.pan().1.abs());
+        }
+        assert!(most > 69.0 && most <= 70.0, "{most}");
         let mut next = Engine::new(style("poolside"), false, 0, "a day").unwrap();
         next.go_on_from(&first);
-        next.step(0.016, &Want { depth: 2.0, place: 0.2, ..want });
-        let pan = next.pan();
-        assert!((pan.0 - 52.0).abs() < 0.1 && (pan.1 + 42.0).abs() < 0.1, "{pan:?}");
+        next.step(0.016, &want);
+        assert!((next.pan().1 - first.pan().1).abs() < 3.0);
     }
+
+    /// A picture that is set about the cover is set about the one a page has,
+    /// at once, and stays about the last there was on a page with none.
+    #[test]
+    fn a_picture_stays_about_the_last_cover() {
+        let motion = crate::style::ALL[crate::style::index_of("long-play").unwrap()].motion.unwrap();
+        let mut engine = Engine::new(motion, false, 0, "a day").unwrap();
+        let home = Want { lens: true, ring: Some((121.6, 194.4, 59.2)), ..Default::default() };
+        let now = Want { art: Some((130.0, 158.0, 110.0)), ..Default::default() };
+        let covers = |engine: &Engine| {
+            let stage = engine.stage((48, 36), false);
+            (stage.mv[0], stage.art[3], stage.ring[3])
+        };
+        engine.step(0.016, &home);
+        assert_eq!(covers(&engine), (0.0, 0.0, 1.0));
+        let ring = engine.stage((48, 36), false).ring;
+        assert!([252.0, 243.0, 74.0].iter().zip(ring).all(|(a, b)| (a - b).abs() < 0.01), "{ring:?}");
+        assert!(engine.set_otherwise(&now));
+        engine.step(0.016, &now);
+        assert_eq!(covers(&engine), (1.0, 1.0, 0.0));
+        // The record comes out of its sleeve there, and stays out on a page with
+        // no cover; at Home it has none.
+        (0..300).for_each(|_| engine.step(0.016, &now));
+        let out = engine.out;
+        assert!(out > 30.0, "{out}");
+        engine.step(0.016, &Want::default());
+        assert_eq!((covers(&engine), engine.out), ((1.0, 0.0, 0.0), out));
+        engine.step(0.016, &home);
+        assert_eq!((covers(&engine), engine.out), ((0.0, 0.0, 1.0), 0.0));
+    }
+
     /// A picture that fails costs the frames it fails in, and nothing else.
     #[test]
     fn a_picture_that_fails_is_done_without() {
@@ -998,7 +1119,7 @@ mod tests {
         let mut worker = worker::Worker::start(3);
         for (clock, there) in [(60.0, false), (101.0, true), (60.0, false), (101.0, true)] {
             engine.clock = clock;
-            worker.offer(1, &engine, 8, 6, false, 0.1);
+            worker.offer(1, &engine, 8, 6, false, worker::Of { after: 0.1, page: 0 });
             worker.settle();
             assert!(worker.take().is_some_and(|(_, done)| matches!(done, worker::Done::Frame(image, _) if image.rgba[0] == 9)) == there && !worker.awaited());
         }
@@ -1026,10 +1147,12 @@ mod tests {
             for _ in 0..moments {
                 // Nothing, all, or a part of it.
                 let mut some = || [0.0, 1.0, part(), part()][(part() * 4.0) as usize];
-                (engine.lens, engine.playing, engine.progress, engine.art) = (some(), some(), some(), some());
-                (engine.place, engine.stir, engine.moment, engine.over, engine.tune.2) = (some(), some(), some(), some(), some());
+                (engine.lens, engine.playing, engine.progress, engine.about) = (some(), some(), some(), some());
+                (engine.stir, engine.moment, engine.over, engine.tune.2) = (some(), some(), some(), some());
+                (engine.art, engine.ring) = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)][(part() * 3.0) as usize];
                 engine.at = [(156.0, 200.0, 100.0), (166.0, 210.0, 110.0), (156.0, 200.0, 160.0), (400.0, 225.0, 150.0)][(part() * 4.0) as usize];
-                (engine.depth, engine.rows) = (part() * 7.0, (part() - 0.5) * if part() < 0.1 { 100_000.0 } else { 1000.0 });
+                engine.ring_at = [RING, (252.0, 243.0, 66.0)][(part() * 2.0) as usize];
+                (engine.gone, engine.rows) = (part() * 95.0, (part() - 0.5) * if part() < 0.1 { 100_000.0 } else { 1000.0 });
                 engine.clock = 60.0 + part() * if part() < 0.5 { 600.0 } else { WRAP - 60.0 };
                 engine.hours = v2(if part() < 0.1 { 86_399.9 } else { part() * 86_400.0 }, (part() * 2.0).floor());
                 engine.sun = sunlight(1_700_000_000 + (part() * 1e8) as i64);
@@ -1041,12 +1164,12 @@ mod tests {
                     let drawn = engine.try_render_on(48, 36, quiet, 1);
                     // (A point left see-through shows what is under the picture.)
                     if drawn.is_none_or(|image| image.rgba.chunks_exact(4).any(|point| point[3] != 255)) {
-                        failed.lock().unwrap().push(format!("{} at {}, {} down its list, {} rows on", style.id, engine.clock, engine.place, engine.rows));
+                        failed.lock().unwrap().push(format!("{} at {}, {} rows gone by, {} turned", style.id, engine.clock, engine.gone, engine.rows));
                         return;
                     }
                     engine.clock += part();
                     engine.rows += part() - 0.5;
-                    engine.place = (engine.place + (part() - 0.5) * 0.04).clamp(0.0, 1.0);
+                    engine.gone += part() - 0.5;
                 }
             }
         };
@@ -1076,7 +1199,7 @@ mod tests {
         for style in crate::style::ALL.iter() {
             let Some(motion) = style.motion else { continue };
             // On Now Playing, where some of them are about the cover.
-            let want = Want { depth: 1.0, playing: true, song: Some((0.3, 0.004)), art: Some((88.0, 106.0, 67.0)), ..Default::default() };
+            let want = Want { playing: true, song: Some((0.3, 0.004)), art: Some((88.0, 106.0, 67.0)), ..Default::default() };
             let mut engine = Engine::new(motion, style.light, 0x000000, "2026-12-13").unwrap();
             (0..200).for_each(|_| engine.step(0.1, &want));
             let drawn = |change: &dyn Fn(&mut Engine)| {
@@ -1090,11 +1213,43 @@ mod tests {
             let known = sonora_motion::paces::moved(motion.picture).map(|far| far > 0.0);
             // (All of them make room for the cover: that is a change of light,
             // hardly to be seen from one step to the next.)
-            let (one, next) = (drawn(&|e| e.art = 0.5), drawn(&|e| e.art = 0.53));
+            let (one, next) = (drawn(&|e| e.at = (200.0, 200.0, 80.0)), drawn(&|e| e.at = (206.0, 203.0, 82.0)));
             let far = one.chunks(4).zip(next.chunks(4)).filter(|(a, b)| (0..3).any(|n| a[n].abs_diff(b[n]) > 20)).count();
             let found = [moves(&|e| e.rows += 3.0), moves(&|e| e.stir = 1.0), moves(&|e| e.progress = 0.8), far * 200 > one.len() / 4];
             assert_eq!(found, known, "{}: rows, stir, song, and cover ({far})", motion.picture);
             assert_eq!(moves(&|e| e.tune = (e.tune.0 + 1, e.tune.0, 0.5)), sonora_motion::paces::has_figures(motion.picture), "{}: figures", motion.picture);
+        }
+    }
+
+    /// Which pictures have something at the cover at Home, and which are set
+    /// about a cover, is known: a page with another cover is faded into where
+    /// that shows, and nowhere else.
+    #[test]
+    fn what_minds_a_cover_is_known() {
+        for style in crate::style::ALL.iter() {
+            let Some(motion) = style.motion else { continue };
+            let mut engine = Engine::new(motion, style.light, 0x000000, "2026-12-13").unwrap();
+            let home = Want { playing: true, song: Some((0.3, 0.004)), art: Some((88.0, 106.0, 67.0)), ring: Some((121.6, 194.4, 59.2)), ..Default::default() };
+            (0..200).for_each(|_| engine.step(0.1, &home));
+            let known = [motion.rings > 0.0 || sonora_motion::paces::at_home(motion.picture), sonora_motion::paces::about_a_cover(motion.picture)];
+            let mut seen = [false; 2];
+            // (Some seconds, as the tiles of Azulejos rest between the waves.)
+            for _ in 0..6 {
+                let drawn = |ring: f32, about: f32| {
+                    let mut engine = engine.clone();
+                    (engine.art, engine.ring, engine.about) = (0.0, ring, about);
+                    engine.render_on(160, 120, false, 2).rgba
+                };
+                let there = drawn(1.0, 0.0);
+                // (What is kept from an earlier frame may be a step or two off.)
+                let shows = |other: Vec<u8>| other.iter().zip(&there).any(|(a, b)| a.abs_diff(*b) > 3);
+                seen = [seen[0] || shows(drawn(0.0, 0.0)), seen[1] || shows(drawn(1.0, 1.0))];
+                if seen == known {
+                    break;
+                }
+                (0..15).for_each(|_| engine.step(0.1, &home));
+            }
+            assert_eq!(seen, known, "{}: at Home's cover, and about a cover", motion.picture);
         }
     }
 
@@ -1103,28 +1258,28 @@ mod tests {
     #[test]
     fn a_slow_picture_waits_and_a_stirred_one_does_not() {
         let style = |id: &str| crate::style::ALL[crate::style::index_of(id).unwrap()].motion.unwrap();
-        let want = Want { lens: true, playing: true, place: 0.4, song: Some((0.4, 0.004)), ..Default::default() };
+        let want = Want { lens: true, playing: true, song: Some((0.4, 0.004)), ..Default::default() };
         let run = |engine: &mut Engine, want: &Want| (0..200).for_each(|_| engine.step(0.05, want));
-        let mut silk = Engine::new(style("midnight-silk"), false, 0, "a day").unwrap();
-        silk.step(0.05, &want);
-        run(&mut silk, &want);
-        assert_eq!(silk.wait(), Some(1.0 / 3.0));
+        let mut clouds = Engine::new(style("cumulus"), false, 0, "a day").unwrap();
+        clouds.step(0.05, &want);
+        run(&mut clouds, &want);
+        assert_eq!(clouds.wait(), Some(1.0 / 3.0));
         // The wheel's stir has its clock go faster, and no more.
-        silk.turn(1);
-        silk.step(0.05, &want);
-        assert_eq!(silk.wait(), Some(1.0 / 10.0));
-        run(&mut silk, &want);
+        clouds.turn(1);
+        clouds.step(0.05, &want);
+        assert_eq!(clouds.wait(), Some(1.0 / 10.0));
+        run(&mut clouds, &want);
         // Neither does another room, which is somewhere else in its song.
-        silk.step(0.05, &Want { song: Some((0.8, 0.004)), ..want.clone() });
-        assert_eq!(silk.wait(), Some(1.0 / 3.0));
-        // The list takes all of it along: that is followed at once, and less
-        // closely as it comes to rest.
-        let moved = Want { place: 0.9, ..want.clone() };
+        clouds.step(0.05, &Want { song: Some((0.8, 0.004)), ..want.clone() });
+        assert_eq!(clouds.wait(), Some(1.0 / 3.0));
+        // The rows of a list take all of it along: that is followed closely, and
+        // less so as it comes to rest.
+        clouds.pass(3);
         let waits: Vec<_> = (0..40).map(|_| {
-            silk.step(0.05, &moved);
-            silk.wait()
+            clouds.step(0.05, &want);
+            clouds.wait()
         }).collect();
-        assert!(waits[..5].iter().all(Option::is_none) && waits[39] == Some(1.0 / 3.0) && waits.is_sorted(), "{waits:?}");
+        assert!(waits[0].is_none() && waits[39] == Some(1.0 / 3.0) && waits.is_sorted(), "{waits:?}");
         let mut lava = Engine::new(style("lava"), false, 0, "a day").unwrap();
         run(&mut lava, &want);
         let playing = lava.wait().unwrap();
@@ -1176,7 +1331,7 @@ mod tests {
         for style in crate::style::ALL.iter() {
             let Some(motion) = style.motion else { continue };
             let Some(mut engine) = Engine::new(motion, style.light, 0x000000, "2026-12-13") else { continue };
-            let want = Want { lens: true, depth: 1.0, place: 0.3, playing: true, song: Some((0.4, 0.004)), ..Want::default() };
+            let want = Want { lens: true, playing: true, song: Some((0.4, 0.004)), ..Want::default() };
             engine.step(0.1, &want);
             let (w, h) = engine.size(480, 360);
             let started = std::time::Instant::now();
@@ -1209,69 +1364,85 @@ mod tests {
     }
 
     /// How far apart two frames of each picture can be (motion/src/paces.rs):
-    /// the most at which a fade between them is, halfway, more than 6 steps
-    /// of 255 from the frame that belongs there at no more than 5 points in a
-    /// thousand, and more than 20 at no more than one. A picture that shows
-    /// the cover is tried without one and with one that has hard edges.
+    /// the most at which a fade between them is, halfway, no more than 3, 4, or 5
+    /// steps of 255 from the frame that belongs there, over any 3 by 3 points of
+    /// it but 20. So a light no larger than that is seen to move evenly, too, which a
+    /// share of the whole screen would not tell. What comes or goes all at once
+    /// is no smoother for more frames: so 2 more than the closest frames are off
+    /// by will do as well, and the two worst moments of eight are passed over.
+    /// A picture that shows the cover is tried without one and with one that
+    /// has hard edges. A record's turning, which goes by the music, is left out.
     /// `cargo test --release -p sonora-ui paces -- --ignored --nocapture`,
     /// with PICTURES=one,another in front for only some of them.
     #[test]
     #[ignore]
     fn paces() {
         const GAPS: [f32; 13] = [0.0167, 0.025, 0.0333, 0.05, 0.0667, 0.0833, 0.1, 0.125, 0.167, 0.25, 0.333, 0.5, 1.0];
+        const MOMENTS: [u32; 8] = [7, 41, 61, 97, 163, 240, 333, 475];
         let only = std::env::var("PICTURES").ok();
         let wanted = |picture: &str| only.as_ref().is_none_or(|only| only.split(',').any(|one| one == picture));
         let styles: Vec<_> = crate::style::ALL.iter().filter(|s| s.motion.is_some_and(|m| wanted(m.picture))).collect();
         let cover = hard_cover();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let lines = std::sync::Mutex::new(Vec::new());
+        let next = AtomicUsize::new(0);
+        let lines = Mutex::new(Vec::new());
+        // What all but 20 places are off by, at the most.
+        let off = |from: &Image, to: &Image, half: &Image| {
+            let w = from.w as usize;
+            let far: Vec<[i32; 3]> = from.rgba.chunks(4).zip(to.rgba.chunks(4)).zip(half.rgba.chunks(4)).map(|((a, b), half)| std::array::from_fn(|c| a[c] as i32 + b[c] as i32 - 2 * half[c] as i32)).collect();
+            let add = |three: [&[i32; 3]; 3]| -> [i32; 3] { std::array::from_fn(|c| three.iter().map(|one| one[c]).sum()) };
+            let mut many = [0u32; 256];
+            let rows: Vec<_> = far.chunks(w).collect();
+            for rows in rows.windows(3) {
+                let down: Vec<_> = (0..w).map(|x| add([&rows[0][x], &rows[1][x], &rows[2][x]])).collect();
+                for three in down.windows(3) {
+                    let about = add([&three[0], &three[1], &three[2]]);
+                    many[about.iter().map(|far| far.unsigned_abs()).max().unwrap() as usize / 18] += 1;
+                }
+            }
+            let mut left = 0;
+            (0..256).rev().find(|&n| { left += many[n]; left > 20 }).unwrap_or(0)
+        };
         std::thread::scope(|scope| {
-            for _ in 0..6 {
+            for _ in 0..7 {
                 scope.spawn(|| {
-                    while let Some(style) = styles.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    while let Some(style) = styles.get(next.fetch_add(1, Relaxed)) {
                         let motion = style.motion.unwrap();
-                        let mut worst = [(0.0f32, 0u8); GAPS.len()];
-                        let tries = if motion.cover.is_some() { 2 } else { 1 };
-                        for (moment, covered) in [7.0, 61.0, 163.0].iter().flat_map(|moment| (0..tries).map(move |n| (*moment, n == 1))) {
-                            let want = Want { lens: true, depth: 1.0, place: 0.3, playing: true, song: Some((0.4, 0.004)), ..Want::default() };
-                            let mut engine = Engine::new(motion, style.light, 0x000000, "2026-12-13").unwrap();
-                            if covered {
-                                engine.subject(Some((1, &cover)), "a song", "a room");
-                            }
-                            for _ in 0..(moment as usize * 10) {
-                                engine.step(0.1, &want);
-                            }
-                            let (w, h) = engine.size(480, 360);
-                            let later = |by: f32| {
-                                let mut engine = engine.clone();
-                                engine.step(by, &want);
-                                engine.render_on(w, h, false, 1).rgba
-                            };
-                            let from = later(0.0);
-                            for (gap, worst) in GAPS.iter().zip(&mut worst) {
-                                let (half, to) = (later(gap / 2.0), later(*gap));
-                                let mut off = [0u32; 256];
-                                for ((a, b), m) in from.chunks(4).zip(to.chunks(4)).zip(half.chunks(4)) {
-                                    let far = (0..3).map(|n| ((a[n] as i32 + b[n] as i32) / 2 - m[n] as i32).unsigned_abs()).max().unwrap();
-                                    off[far as usize] += 1;
+                        let mut worst = [0; GAPS.len()];
+                        for covered in [false, true].into_iter().take(if motion.cover.is_some() { 2 } else { 1 }) {
+                            let mut found = [[0; MOMENTS.len()]; GAPS.len()];
+                            for (n, moment) in MOMENTS.iter().enumerate() {
+                                let want = Want { lens: true, playing: true, song: Some((0.4, 0.004)), ..Want::default() };
+                                let mut engine = Engine::new(motion, style.light, 0x000000, "2026-12-13").unwrap();
+                                if covered {
+                                    engine.subject(Some((1, &cover)), "a song", "a room");
                                 }
-                                let all = (w * h) as f32;
-                                let many = off[7..].iter().sum::<u32>() as f32 / all * 1000.0;
-                                let mut left = 0;
-                                let least = (0..256).rev().find(|&n| { left += off[n]; left as f32 >= all / 1000.0 }).unwrap_or(0);
-                                *worst = (worst.0.max(many), worst.1.max(least as u8));
+                                (0..moment * 10).for_each(|_| engine.step(0.1, &want));
+                                let (w, h) = engine.size(480, 360);
+                                let later = |by: f32| {
+                                    let mut later = engine.clone();
+                                    later.step(by, &want);
+                                    later.spin = engine.spin;
+                                    later.render_on(w, h, false, 1)
+                                };
+                                let from = later(0.0);
+                                for (gap, found) in GAPS.iter().zip(&mut found) {
+                                    found[n] = off(&from, &later(*gap), &later(gap / 2.0));
+                                }
+                            }
+                            for (worst, mut found) in worst.iter_mut().zip(found) {
+                                found.sort();
+                                *worst = found[MOMENTS.len() - 3].max(*worst);
                             }
                         }
-                        let most = GAPS.iter().zip(&worst).take_while(|(_, (many, least))| *many <= 5.0 && *least <= 20).last().map_or(0.0, |(gap, _)| *gap);
-                        let said: Vec<String> = worst.iter().map(|(many, least)| format!("{many:5.1}/{least:<3}")).collect();
-                        lines.lock().unwrap().push(format!("{:<18} {most:<7} {}", motion.picture, said.join(" ")));
+                        let most = [3, 4, 5].map(|limit| GAPS.iter().zip(&worst).take_while(|(_, off)| **off <= limit.max(worst[0] + 2)).last().map_or(0.0, |(gap, _)| *gap));
+                        lines.lock().unwrap().push(format!("{:<18} {}   {}", motion.picture, most.map(|gap| format!("{gap:<6}")).join(" "), worst.map(|off| format!("{off:<6}")).join(" ")));
                     }
                 });
             }
         });
         let mut lines = lines.into_inner().unwrap();
         lines.sort();
-        eprintln!("{:<18} {:<7} {}", "seconds apart", "most", GAPS.map(|gap| format!("{gap:<9}")).join(" "));
+        eprintln!("{:<18} {:<20}   {}", "seconds apart", "off by 3, 4, or 5", GAPS.map(|gap| format!("{gap:<6}")).join(" "));
         eprintln!("{}", lines.join("\n"));
     }
 
@@ -1284,7 +1455,7 @@ mod tests {
         let cover = hard_cover();
         for style in crate::style::ALL.iter() {
             let Some(motion) = style.motion else { continue };
-            let want = Want { lens: true, depth: 1.0, place: 0.3, playing: true, song: Some((0.4, 0.004)), ..Want::default() };
+            let want = Want { lens: true, playing: true, song: Some((0.4, 0.004)), ..Want::default() };
             let drawings: Vec<String> = [7, 61, 163].iter().map(|moment| {
                 let mut engine = Engine::new(motion, style.light, 0x000000, "2026-12-13").unwrap();
                 if motion.cover.is_some() {
@@ -1293,7 +1464,8 @@ mod tests {
                 for _ in 0..moment * 10 {
                     engine.step(0.1, &want);
                 }
-                let (gap, (w, h)) = (engine.wait().unwrap(), engine.size(480, 360));
+                let gap = crate::app::motion_gap(engine.wait(), engine.least(), 60, 0.0154).unwrap();
+                let (w, h) = engine.size(480, 360);
                 let was = engine.render_on(w, h, false, 6);
                 engine.step(gap, &want);
                 let step = fade_step(&was, &engine.render_on(w, h, false, 6));
@@ -1315,7 +1487,7 @@ mod tests {
             let Some(motion) = style.motion else { continue };
             let Some(mut engine) = Engine::new(motion, style.light, 0x000000, "2026-12-13") else { continue };
             for (n, (lens, art)) in [(true, None), (false, Some((120.0, 150.0, 90.0))), (true, None)].into_iter().enumerate() {
-                let want = Want { lens, depth: 1.0, place: 0.3, playing: true, art, song: Some((0.4, 0.004)), ..Want::default() };
+                let want = Want { lens, playing: true, art, song: Some((0.4, 0.004)), ..Want::default() };
                 for _ in 0..(1 + n * 37) {
                     engine.step(0.1 + n as f32 * 0.9, &want);
                 }
@@ -1360,14 +1532,15 @@ mod tests {
         for style in crate::style::ALL.iter() {
             let Some(motion) = style.motion else { continue };
             let Some(mut engine) = Engine::new(motion, style.light, 0x000000, "2026-12-13") else { continue };
-            let want = Want { lens: true, depth: 1.0, place: 0.3, playing: true, song: Some((0.4, 0.004)), ..Want::default() };
+            let want = Want { lens: true, playing: true, song: Some((0.4, 0.004)), ..Want::default() };
             engine.step(0.1, &want);
             let a = engine.render(48, 36, false);
-            for _ in 0..20 {
-                engine.step(0.1, &want);
-            }
-            let b = engine.render(48, 36, false);
-            assert_ne!(a.rgba, b.rgba, "{} stands still", style.id);
+            // (The tiles of Azulejos rest for some seconds between the waves.)
+            let b = (0..5).map(|_| {
+                (0..20).for_each(|_| engine.step(0.1, &want));
+                engine.render(48, 36, false)
+            }).find(|b| b.rgba != a.rgba);
+            let b = b.unwrap_or_else(|| panic!("{} stands still", style.id));
             // Lightness within the bound, give or take the points of light.
             let lum = |img: &Image| {
                 let mut sum = 0.0;
