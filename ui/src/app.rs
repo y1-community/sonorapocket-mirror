@@ -1141,6 +1141,8 @@ pub struct App {
     /// it, and which engine they are for.
     motion_worker: Option<motion::worker::Worker>,
     motion_generation: u64,
+    /// Whether each tick has the picture whole, as it stands then.
+    motion_whole: bool,
     /// How much of the style's moving picture shows (1, all), and the
     /// frame it waits for before it shows again: a record is put back in
     /// its sleeve while Now Playing moves, and the frames drawn before
@@ -1453,6 +1455,7 @@ impl App {
             motion_page: MotionPage::default(),
             motion_worker: None,
             motion_generation: 0,
+            motion_whole: false,
             motion_veil: 1.0,
             glint_at: (0.0, 0.0, 0.0, 0.0),
             veil_until: None,
@@ -1706,7 +1709,7 @@ impl App {
         // The frame to go on to, if there is one; how long it takes to fade
         // in, and how much of that has passed already. One that takes no time
         // is shown whole.
-        let frame = if self.motion_frame == 0 {
+        let frame = if self.motion_frame == 0 || self.motion_whole {
             // The first frame at once, so that the style is seen at once.
             Some((engine.first(w, h, quiet, ground, motion::CORES), 0.0, 0.0, page.number))
         } else if let Some(worker) = &mut self.motion_worker {
@@ -1908,6 +1911,13 @@ impl App {
     /// shared among `threads` cores, instead of a few rows each tick.
     pub fn draw_motion_apart(&mut self, threads: usize) {
         self.motion_worker = Some(motion::worker::Worker::start(threads.max(1)));
+    }
+
+    /// Have the picture of a style in motion drawn whole at each tick from now
+    /// on, as it stands then and however long that takes: for a film or a
+    /// single frame of the screen, whose time is not the clock's.
+    pub fn draw_motion_whole(&mut self) {
+        self.motion_whole = true;
     }
 
     /// Wait for the style's next frame, if one is being drawn: a test's time
@@ -4096,8 +4106,9 @@ impl App {
                 Entry::opens(t(Key::ScreenOffWords), Kind::DisplaySleepPair).say(t(Key::SayDisplaySleep)),
                 Entry::opens(t(Key::KeepNowWords), Kind::KeepNowPair).say(t(Key::SayKeepNowWords)),
                 Entry::opens(t(Key::DeviceSleepWords), Kind::DeviceSleepChoices).value(sleep_label(self.locale(), self.settings.device_sleep)).say(t(Key::SayDeviceSleepWords)),
-                // (As many as this screen shows, of those that refresh a little oftener.)
-                Entry::new(t(Key::FrameRateWords), Action::FrameRate).value(format!("{:.0} fps", 1.0 / drawing(self.settings.frame_rate, self.refresh))).say(t(Key::SayFrameRateWords)),
+                // (In round numbers: frames keep step with the screen, so one that refreshes
+                // 65 times a second shows 65, 32, and 16.)
+                Entry::new(t(Key::FrameRateWords), Action::FrameRate).value(format!("{} fps", self.settings.frame_rate)).say(t(Key::SayFrameRateWords)),
                 Entry::new(t(Key::BatteryPercentWords), Action::BatteryPercent)
                     .value(self.on_off(self.settings.battery_percent))
                     .lit(self.settings.battery_percent)
