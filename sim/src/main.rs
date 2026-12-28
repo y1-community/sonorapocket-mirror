@@ -69,8 +69,9 @@
 //!                     give in place of the made-up household's: the start of
 //!                     the path asked for, and the answer as a string, written
 //!                     as the made-up household's own are. `state` is the
-//!                     household itself, and `file:PATH` as the answer for a
-//!                     picture is that picture
+//!                     household itself, `file:PATH` as the answer for a
+//!                     picture is that picture, and an empty answer is one
+//!                     that does not come
 //!   --charging        the cable in, and the battery filling
 //!   --update VERSION  a version found to offer, with made-up notes, or with
 //!                     --notes FILE those in the file (a `## VERSION`, then
@@ -145,16 +146,24 @@ impl Host {
         }
         for request in self.app.take_requests() {
             match (&self.client, request) {
-                (Some(_), Request::Post { path, body }) if self.read_only => eprintln!("not sent: POST {path} {body}"),
+                (Some(_), Request::Post { path, body }) if self.read_only => {
+                    eprintln!("not sent: POST {path} {body}");
+                    self.app.event(Event::Level { path, body, taken: true });
+                }
                 (Some(_), Request::Delete { path }) if self.read_only => eprintln!("not sent: DELETE {path}"),
                 (Some(_), Request::Put { path, body }) if self.read_only => eprintln!("not sent: PUT {path} {body}"),
                 (Some(_), Request::PostFor { path, body, .. }) if self.read_only => eprintln!("not sent: POST {path} {body}"),
                 (Some(_), Request::PutFor { path, body, .. }) if self.read_only => eprintln!("not sent: PUT {path} {body}"),
                 (Some(_), Request::DeleteFor { path, body, .. }) if self.read_only => eprintln!("not sent: DELETE {path} {body}"),
                 (Some(client), request) => client.send(request),
-                // The made-up household answers reads and ignores the rest.
+                // The made-up household answers reads, takes every level
+                // without a word of it, and ignores the rest.
+                (None, Request::Post { path, body }) => self.app.event(Event::Level { path, body, taken: true }),
                 (None, Request::Get { token, path }) => {
                     let staged = self.staged.iter().find(|(start, _)| path.starts_with(start.as_str())).map(|(_, body)| Ok(body.clone()));
+                    if matches!(&staged, Some(Ok(body)) if body.is_empty()) {
+                        continue;
+                    }
                     self.app.event(Event::Reply { token, result: staged.unwrap_or_else(|| sample::reply(&path)).map(cover::reply) });
                     any = true;
                 }
