@@ -15,7 +15,7 @@ use crate::image::{Image, ImageId, Images};
 use crate::input::Input;
 use crate::alarm::{self, Form};
 use crate::info::{Info, Line};
-use crate::list::{Action, AlarmChange, Entry, HostAction, How, InfoAct, Kind, LibDo, LibList, ListScreen, RoomField, SceneChange, Slide};
+use crate::list::{tells_room, Action, AlarmChange, Entry, HostAction, How, InfoAct, Kind, LibDo, LibList, ListScreen, RoomField, SceneChange, Slide, Tells};
 use crate::picker::{PickFor, PickerScreen};
 use crate::slider::{Shown, SliderScreen};
 use crate::model::{self, encode, json_string, Event, Item, Request, State, Transport, Zone};
@@ -456,6 +456,7 @@ mod levels;
 mod local_room;
 mod offer;
 mod outputs;
+mod reach;
 mod rest;
 pub use local_room::{LocalMemory, LocalOut, LocalRow, LOCAL_UUID};
 mod scene_edit;
@@ -893,6 +894,8 @@ pub struct App {
     service_account: HashMap<i64, String>,
     /// The request for the services in use, made as Music opens.
     services_token: Option<u64>,
+    /// The backend has said that they changed.
+    services_told: bool,
     /// Seconds since the services were last asked for Now Playing's logo,
     /// and how long to wait before asking again while it is missing.
     services_age: f32,
@@ -967,6 +970,7 @@ pub struct App {
     pub(crate) dimmed: bool,
     /// The wait before the player itself sleeps.
     rest: rest::Rest,
+    reach: reach::Reach,
     /// Seconds the room in hand has not been playing.
     silent_for: f32,
     /// How far the rows have dimmed under the letters, 0 to 1.
@@ -1331,6 +1335,7 @@ impl App {
             sleep_left: None,
             service_account: HashMap::new(),
             services_token: None,
+            services_told: false,
             services_age: 0.0,
             services_wait: SERVICES_FIRST_WAIT,
             radio_location: (String::new(), String::new()),
@@ -1355,6 +1360,7 @@ impl App {
             looking_time: 0.0,
             dimmed: false,
             rest: Default::default(),
+            reach: Default::default(),
             silent_for: SONG_GAP,
             menu_idle: 0.0,
             say_on: (0, 0),
@@ -1611,7 +1617,7 @@ impl App {
     }
 
     pub fn take_requests(&mut self) -> Vec<Request> {
-        let requests = std::mem::take(&mut self.requests);
+        let requests = self.reach_lets_go();
         self.usage_asked(&requests);
         requests
     }
@@ -2337,10 +2343,15 @@ impl App {
     /// A long list in letter order, other than an album's or a playlist's
     /// own songs: one a fast spin goes through by letters.
     fn lettered(list: &ListScreen) -> bool {
-        let kind_ok = matches!(&list.kind, Kind::Browse(id) if !id.starts_with("SQ:") && id != "FV:2" && !id.starts_with("R:"))
-            || matches!(&list.kind, Kind::Service { item, .. } if item != "root");
+        let kind_ok = match &list.kind {
+            Kind::Browse(id) => !id.starts_with("SQ:"),
+            Kind::Service { .. } | Kind::Favorites | Kind::Playlists | Kind::SavedRadio => true,
+            _ => false,
+        };
         let collection = list.subject.as_deref().is_some_and(|i| matches!(if i.kind.is_empty() { i.item_type.as_str() } else { i.kind.as_str() }, "album" | "playlist"));
-        kind_ok && !collection && list.total.max(list.entries.len()) > crate::letters::LONG_LIST
+        // In one laid out in shelves the rows are not where the letters are
+        // said to be.
+        kind_ok && !collection && list.shift == list.heads && list.total.max(list.listed().count()) > crate::letters::LONG_LIST
     }
 
     /// Ask where each letter starts in a long list just read.
@@ -2377,8 +2388,11 @@ impl App {
         let letter = match self.spin {
             Some((letter, ..)) => crate::letters::step(&starts, letter, way),
             None => {
+                // The letter of the row the wheel is on; from Search, say,
+                // the first there is.
+                let own = list.drum.focus() < list.heads;
                 let title = list.focused().map(|e| e.title.clone()).unwrap_or_default();
-                match crate::letters::start_letter(&starts, &title) {
+                match if own { starts.first().map(|(l, _)| *l) } else { crate::letters::start_letter(&starts, &title) } {
                     Some(l) => l,
                     None => return false,
                 }
@@ -2395,19 +2409,20 @@ impl App {
 
     /// Go to where a letter starts: at once if it has been read, else to
     /// its place, the rows before it held empty until read.
-    fn go_to_letter(&mut self, letter: char) {
+    pub(crate) fn go_to_letter(&mut self, letter: char) {
         let Some(Screen::List(list)) = self.stack.last_mut() else { return };
         let Some(target) = crate::letters::place_of(&list.letter_starts(), letter) else { return };
         if target >= list.entries.len() || list.entries[target].hole {
-            let total = list.total.max(target + 1);
-            while list.entries.len() < total {
+            let rows = (list.total + list.heads).max(target + 1);
+            while list.entries.len() < rows {
                 list.entries.push(Entry::hole());
             }
             list.next = None;
             list.jump(target);
             if !list.fetching {
                 let Some(Screen::List(mut list)) = self.stack.pop() else { return };
-                self.fetch(&mut list, target);
+                let start = target - list.heads;
+                self.fetch(&mut list, start);
                 self.stack.push(Screen::List(list));
             }
         } else {
@@ -3090,6 +3105,7 @@ impl App {
             self.wifi_known = true;
             self.dirty = true;
         }
+        let wifi = self.wifi_since_waking(wifi);
         if wifi == self.wifi {
             return;
         }
@@ -3124,6 +3140,7 @@ impl App {
         }
         self.refresh(|_| false);
         self.say_wifi_loading();
+        self.reach_wifi();
     }
 
     /// "Loading..." on the networks' page while it waits for the first.
@@ -3296,7 +3313,11 @@ impl App {
     /// True while the networks or the password screen is on top, which is
     /// when the host should keep looking for networks.
     pub fn wants_networks(&self) -> bool {
-        matches!(self.top(), Screen::List(l) if l.kind == Kind::Wifi) || matches!(self.top(), Screen::Entry(_))
+        match self.top() {
+            Screen::List(l) => l.kind == Kind::Wifi,
+            Screen::Entry(e) => matches!(e.purpose, Purpose::WifiPassword | Purpose::WifiName | Purpose::HiddenPassword),
+            _ => false,
+        }
     }
 
 
@@ -4495,6 +4516,7 @@ impl App {
 
     /// Ask for a page of a fetched list.
     fn fetch(&mut self, list: &mut ListScreen, start: usize) {
+        list.reading = start;
         if list.kind == Kind::Queue && self.is_local() {
             let rows = self.local_queue_rows();
             list.fetching = false;
@@ -4645,6 +4667,9 @@ impl App {
 
     fn reply(&mut self, token: u64, result: Result<String, String>) {
         let failure = self.failures.remove(&token);
+        if self.reach_reply(token, &result, failure.as_ref()) {
+            return;
+        }
         if self.alarm_reads.as_ref().is_some_and(|(_, parts)| parts.iter().any(|(t, _)| *t == token)) {
             return self.alarm_part(token, result);
         }
@@ -4850,7 +4875,11 @@ impl App {
             let value = result.ok().and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok()).unwrap_or_default();
             self.services = value.get("households").cloned().filter(|v| v.is_array()).unwrap_or(serde_json::json!([]));
             self.want_art();
-            return self.refresh(|k| *k == Kind::Music);
+            let told = std::mem::take(&mut self.services_told);
+            if told {
+                self.close_gone_services();
+            }
+            return self.refresh(|k| *k == Kind::Music || (told && matches!(k, Kind::Service { .. })));
         }
         if let Some(household) = self.library_tokens.remove(&token) {
             match result.ok().and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok()).filter(|v| v.is_object()) {
@@ -5023,10 +5052,14 @@ impl App {
         }
         let Some((screen, fetch)) = self.pending.remove(&token) else { return };
         let Some(at) = self.stack.iter().position(|s| matches!(s, Screen::List(l) if l.id == screen)) else { return };
-        let (kind, had, subject) = match &self.stack[at] {
-            Screen::List(l) => (l.kind.clone(), l.entries.len(), l.subject.as_ref().map(|i| (i.display_type.clone(), i.item_type.clone())).unwrap_or_default()),
+        let (kind, had, shift, subject) = match &self.stack[at] {
+            Screen::List(l) => (l.kind.clone(), l.entries.len(), l.shift, l.subject.as_ref().map(|i| (i.display_type.clone(), i.item_type.clone())).unwrap_or_default()),
             _ => return,
         };
+        // A later page that fails leaves the rows shown (Sonora's
+        // followPages). One gone to by its letter is what is looked at, and
+        // says what is wrong with it.
+        let later = matches!(&self.stack[at], Screen::List(l) if l.reading > 0 && l.focused().is_some_and(|e| !e.hole));
         let sid = match &kind {
             Kind::Service { sid, .. } => Some(*sid),
             Kind::SearchResults { sid, .. } => *sid,
@@ -5041,7 +5074,19 @@ impl App {
         let mut append = false;
         // A page read into the places of rows not read yet, part way down.
         let mut splice = None;
+        // The rows of the list's own put before the others, and how many
+        // rows the others make more than they are where they come from.
+        let (mut heads, mut more) = (0, 0);
+        // How many rows came.
+        let mut read = 0;
         match result {
+            // No answer: asked for again as the wheel goes on.
+            Err(_) if later => {
+                if let Screen::List(list) = &mut self.stack[at] {
+                    list.fetching = false;
+                }
+                return;
+            }
             Err(error) => (message, failed) = (error, true),
             Ok(body) => match fetch {
                 Fetch::Page | Fetch::Whole => {
@@ -5049,18 +5094,20 @@ impl App {
                     self.link_needed.remove(&screen);
                     self.browse_lines = (value.get("display_types").cloned().unwrap_or_default(), subject.0.clone(), subject.1.clone());
                     if let Some(error) = value.get("error") {
+                        // Refused: the list ends with what it has.
+                        if later {
+                            self.browse_lines = Default::default();
+                            if let Screen::List(list) = &mut self.stack[at] {
+                                (list.fetching, list.next) = (false, None);
+                            }
+                            return;
+                        }
                         (message, failed) = (self.page_error(&value), true);
                         // A service the speakers have but Sonora has no
                         // login for: CR300's words, and a row that links it.
                         if let (Some(sid), true) = (sid, error.get("needs_auth").and_then(|v| v.as_bool()) == Some(true)) {
                             message.clear();
                             entries.extend(self.needs_link(screen, sid));
-                        }
-                        // One that has ended says so, and then where to go to
-                        // remove it. A row here takes that sentence's place.
-                        if let Some(row) = sid.filter(|_| has_ended(&value)).and_then(|sid| self.remove_ended(sid)) {
-                            (message, failed) = (first_sentence(&message).to_owned(), false);
-                            entries.push(row);
                         }
                     }
                     // A service's home that comes as shelves (Sonos Radio's):
@@ -5114,17 +5161,22 @@ impl App {
                     if matches!(&kind, Kind::Browse(id) if id.starts_with("S:")) {
                         sort_folder(&mut page.items, &self.settings.folder_sort);
                     }
+                    // Where it goes in the list: at its end, or among rows
+                    // that wait to be read.
                     let start = page.start.max(page.index);
-                    append = start > 0 && start == had;
-                    if start > 0 && start < had {
-                        splice = Some(start);
-                    }
+                    append = start > 0 && start + shift >= had;
+                    splice = (start > 0 && !append).then_some(start + shift);
                     let base = if append || splice.is_some() { start } else { 0 };
                     let count = page.items.len();
+                    read = count;
                     total = if matches!(fetch, Fetch::Whole) { count } else { page.total };
+                    if matches!(fetch, Fetch::Page) && count > 0 && base + count < total {
+                        next = Some(base + count);
+                    }
                     if shelf_count > 0 {
                         page.items.retain(|i| i.children.is_empty());
                         total = total.max(entries.len() + page.items.len());
+                        more = (entries.len() + page.items.len()).saturating_sub(count);
                     }
                     for (i, item) in page.items.into_iter().enumerate() {
                         // A place opens on the places in it until it is
@@ -5150,9 +5202,6 @@ impl App {
                             self.queue_items.insert(n as u32, item.clone());
                         }
                         entries.push(self.item_entry(item, sid, number));
-                    }
-                    if matches!(fetch, Fetch::Page) && count > 0 && base + count < total {
-                        next = Some(base + count);
                     }
                     if matches!(kind, Kind::PlaylistPick | Kind::ServicePlaylists(_)) {
                         total = entries.len();
@@ -5233,33 +5282,39 @@ impl App {
                 }
             },
         }
-        // A source's own list begins with Search, which searches that source.
-        if let Kind::Service { sid, item } = &kind {
-            if item == "root" && !append && message.is_empty() && !self.link_needed.contains_key(&screen) {
-                entries.insert(0, Entry::opens(self.t(Key::Search).to_owned(), Kind::SearchBy(Some(*sid))).bare());
+        let first_page = !append && splice.is_none();
+        if let (Kind::Service { sid, item }, true) = (&kind, first_page) {
+            let mut lead = Vec::new();
+            // One that has closed down says so, with the way to take it off
+            // the system beside it.
+            let ended = if failed && !message.is_empty() { self.remove_ended(*sid) } else { None };
+            if let Some(row) = ended {
+                failed = false;
+                lead.push(row);
+            } else if item == "root" && !self.link_needed.contains_key(&screen) {
+                // Its own list begins with Search, which searches it, also
+                // where there is nothing else on the page.
+                lead.push(Entry::opens(self.t(Key::Search).to_owned(), Kind::SearchBy(Some(*sid))).bare());
+                if entries.is_empty() && message.is_empty() && *sid != 254 {
+                    message = self.t(Key::Empty).to_owned();
+                }
             }
-            // Radio's own rows lead its list: the stations and shows kept,
-            // and the radio nearby.
-            if *sid == 254 && item == "root" && !append {
+            // Radio's own rows come next: the stations and shows kept, and
+            // the radio nearby.
+            if *sid == 254 && item == "root" {
                 let (node, city) = self.radio_location.clone();
                 let local = if city.is_empty() { self.t(Key::LocalRadio).to_owned() } else { strings::fill(self.t(Key::LocalRadioIn), &[("city", &city)]) };
                 let local_item = if node.is_empty() { "local".to_owned() } else { node };
-                let at = usize::from(message.is_empty());
-                let mine = [
-                    Entry::opens(self.t(Key::MyStations).to_owned(), Kind::Browse("R:0/0".into())),
-                    Entry::opens(self.t(Key::MyShows).to_owned(), Kind::Browse("R:0/1".into())),
-                    Entry::opens(local, Kind::Service { sid: 254, item: local_item }),
-                ];
-                for (n, row) in mine.into_iter().enumerate() {
-                    entries.insert((at + n).min(entries.len()), row);
-                }
-                message.clear();
+                lead.push(Entry::opens(self.t(Key::MyStations).to_owned(), Kind::Browse("R:0/0".into())));
+                lead.push(Entry::opens(self.t(Key::MyShows).to_owned(), Kind::Browse("R:0/1".into())));
+                lead.push(Entry::opens(local, Kind::Service { sid: 254, item: local_item }));
             }
-            // Local radio ends with the way to move it.
-            let local = item == "local" || (!self.radio_location.0.is_empty() && *item == self.radio_location.0);
-            if *sid == 254 && local && !append {
-                entries.push(Entry::opens(self.t(Key::ChangeLocation), Kind::LocationHow));
+            // Local radio begins with the way to move it.
+            if *sid == 254 && (item == "local" || (!self.radio_location.0.is_empty() && *item == self.radio_location.0)) {
+                lead.push(Entry::opens(self.t(Key::ChangeLocation), Kind::LocationHow));
             }
+            heads = lead.len();
+            entries.splice(0..0, lead);
         }
         if entries.is_empty() && message.is_empty() && !append {
             message = match &kind {
@@ -5269,36 +5324,22 @@ impl App {
             };
         }
 
-        // An album's or a playlist's page begins with a row for the whole of
-        // it (Sonora's PageHead).
-        if !append && !entries.is_empty() {
+        if first_page && !entries.is_empty() && message.is_empty() && self.lib_edit.as_ref() != Some(&kind) {
             if let Some(Screen::List(l)) = self.stack.get(at) {
-                if let Some(page) = l.subject.as_deref() {
-                    let kind = if page.kind.is_empty() { page.item_type.as_str() } else { page.kind.as_str() };
-                    let head = match kind {
-                        "album" => {
-                            let songs = strings::fill(self.t(if total == 1 { Key::SongsOne } else { Key::SongsOther }), &[("count", &total.to_string())]);
-                            Some(format!("{} ({songs})", self.t(Key::CompleteAlbum)))
-                        }
-                        "playlist" => Some(self.t(Key::AllSongs).to_owned()),
-                        _ => None,
-                    };
-                    if let Some(head) = head {
-                        let mut entry = Entry::new(head, Action::Whole);
-                        entry.art = page.art.clone();
-                        entries.insert(0, entry);
-                    }
+                if let Some(row) = l.subject.as_deref().and_then(|page| self.whole_row(page, total)) {
+                    entries.insert(0, row);
+                    heads += 1;
                 }
             }
         }
         self.browse_lines = Default::default();
-        let first_page = !append && splice.is_none();
         let Screen::List(list) = &mut self.stack[at] else { return };
         list.loading = false;
         list.fetching = false;
         list.next = next;
-        list.total = total;
+        let before = std::mem::replace(&mut list.total, total);
         if let Some(start) = splice {
+            list.entries.iter_mut().skip(start).take(PAGE).for_each(|e| e.old = false);
             for (i, entry) in entries.into_iter().enumerate() {
                 match list.entries.get_mut(start + i) {
                     Some(slot) => *slot = entry,
@@ -5307,21 +5348,33 @@ impl App {
             }
             // What is still to read past the last row read.
             let read_to = list.entries.iter().rposition(|e| !e.hole).map_or(0, |i| i + 1);
-            list.next = (read_to < list.total && list.entries.len() < list.total).then_some(list.entries.len());
+            let all = list.total + list.heads;
+            list.next = (read_to < all && list.entries.len() < all).then_some(list.entries.len() - list.heads);
             list.message.clear();
         } else if append {
+            list.shift += more;
             list.entries.extend(entries);
             list.message.clear();
         } else {
+            // Read again from its start, as after a sleep, a list keeps the
+            // rows past its first page: the wheel may be among them.
+            let shift = heads + more;
+            if next.is_some() && list.shift == shift {
+                let kept = std::mem::take(&mut list.entries).into_iter().take(shift + before.min(total)).skip(entries.len());
+                entries.extend(kept.map(|e| Entry { old: !e.hole, ..e }));
+                list.next = (entries.len() < shift + total).then_some(entries.len() - shift);
+            }
             (list.message, list.failed) = (message, failed);
+            (list.heads, list.shift) = (heads, shift);
             list.set_entries(entries);
         }
         if first_page {
             self.ask_letters(at);
         }
-        // Gone to a letter not read yet: read on from where the wheel is.
+        // Gone to a letter not read yet, or among rows to be read again: read
+        // on from where the wheel is, as long as there is something there.
         if let Some(Screen::List(list)) = self.stack.get(at) {
-            if list.focused().is_some_and(|e| e.hole) {
+            if read > 0 && list.focused().is_some_and(|e| e.hole || e.old) {
                 if let Some(start) = list.want_page(PAGE, PAGE_AHEAD) {
                     let Screen::List(mut list) = std::mem::replace(&mut self.stack[at], Screen::Now) else { unreachable!() };
                     self.fetch(&mut list, start);
@@ -5342,6 +5395,22 @@ impl App {
         }
         self.mark_queue();
         self.dirty = true;
+    }
+
+    /// The row an album's or a playlist's page begins with, for the whole of
+    /// it (Sonora's PageHead).
+    fn whole_row(&self, page: &Item, total: usize) -> Option<Entry> {
+        let head = match if page.kind.is_empty() { page.item_type.as_str() } else { page.kind.as_str() } {
+            "album" => {
+                let songs = strings::fill(self.t(if total == 1 { Key::SongsOne } else { Key::SongsOther }), &[("count", &total.to_string())]);
+                format!("{} ({songs})", self.t(Key::CompleteAlbum))
+            }
+            "playlist" => self.t(Key::AllSongs).to_owned(),
+            _ => return None,
+        };
+        let mut row = Entry::new(head, Action::Whole);
+        row.art = page.art.clone();
+        Some(row)
     }
 
     /// The rows after the last song of the queue: Edit (Done while
@@ -5429,17 +5498,46 @@ impl App {
     fn lib_tail(&mut self, kind: &Kind) {
         let editing = self.lib_edit.as_ref() == Some(kind);
         let word = self.t(if editing { Key::Done } else { Key::EditRow }).to_owned();
+        let heading = self.t(Key::EditTitle).to_owned();
+        let whole = self.stack.iter().find_map(|s| match s {
+            Screen::List(l) if l.kind == *kind => self.whole_row(l.subject.as_deref()?, l.total),
+            _ => None,
+        });
         let mut items = Vec::new();
         for screen in &mut self.stack {
             let Screen::List(list) = screen else { continue };
             if list.kind != *kind {
                 continue;
             }
+            // While it is edited its heading says so, and there is no row
+            // for the whole of it.
+            match (editing, list.plain.take()) {
+                (true, None) => {
+                    let name = std::mem::take(&mut list.title);
+                    list.title = strings::fill(&heading, &[("name", &name)]);
+                    list.plain = Some(name);
+                    if list.entries.first().is_some_and(|e| e.action == Action::Whole) {
+                        list.entries.remove(0);
+                        (list.heads, list.shift) = (list.heads - 1, list.shift - 1);
+                        list.jump(list.drum.focus().saturating_sub(1));
+                    }
+                }
+                (true, name) => list.plain = name,
+                (false, Some(name)) => {
+                    list.title = name;
+                    if let Some(row) = whole.clone().filter(|_| !list.entries.is_empty()) {
+                        list.entries.insert(0, row);
+                        (list.heads, list.shift) = (list.heads + 1, list.shift + 1);
+                        list.jump(list.drum.focus() + 1);
+                    }
+                }
+                (false, None) => {}
+            }
             list.entries.retain(|e| !e.head && e.action != Action::LibEdit);
             items = list.entries.iter().filter_map(|e| match &e.action { Action::Item(item, _) => Some((**item).clone()), _ => None }).collect();
             if list.next.is_none() && !items.is_empty() {
                 list.entries.push(Entry::head(""));
-                list.entries.push(Entry::new(word.clone(), Action::LibEdit));
+                list.entries.push(Entry::new(word.clone(), Action::LibEdit).lead(if editing { "Check" } else { "Edit" }));
             }
             list.drum.clamp(list.entries.len());
         }
@@ -5542,8 +5640,10 @@ impl App {
                         self.read_sleep(every, room);
                     }
                     // A service linked or removed, here or elsewhere: the
-                    // lists of services, and Music, are read again.
+                    // lists of services, and Music, are read again, and then
+                    // the pages of services that are open.
                     "services" => {
+                        self.services_told = true;
                         self.refresh(|k| matches!(k, Kind::Services | Kind::MyServices(_) | Kind::AvailableServices(_)));
                         if self.have_state && self.services_token.is_none() && (!self.services.is_null() || open(self, &|k| *k == Kind::Music)) {
                             let token = self.next_id;
@@ -5733,6 +5833,12 @@ impl App {
     /// asked of, a speaker gone quiet as such, and Next and Previous only
     /// at a station's skip limit.
     fn command_failed(&mut self, failure: model::Failure) {
+        if !self.reach_doubts(&failure) {
+            self.say_failure(failure);
+        }
+    }
+
+    fn say_failure(&mut self, failure: model::Failure) {
         let uuid = if failure.zone.is_empty() {
             ["/api/zones/", "/api/queue/"].iter().find_map(|head| failure.path.strip_prefix(head)).map(|rest| rest.split(['/', '?']).next().unwrap_or("").to_owned()).unwrap_or_default()
         } else {
@@ -5820,7 +5926,7 @@ impl App {
             return;
         };
         let (uuid, grouped) = (zone.uuid.clone(), zone.group_members.len() > 1);
-        if zone.fixed_output && !grouped {
+        if zone.fixed_output && !grouped || self.reach_holds(Tells::Room) {
             return;
         }
         let Some((now, _)) = self.volume() else { return };
@@ -5886,15 +5992,7 @@ impl App {
             Input::PlayPause => {
                 let Some(zone) = self.zone(&uuid) else { return true };
                 let muted = if group { zone.group_muted } else { zone.muted };
-                if let Some(z) = self.state.zones.iter_mut().find(|z| z.uuid == uuid) {
-                    if group {
-                        z.group_muted = !muted;
-                    } else {
-                        z.muted = !muted;
-                    }
-                }
                 self.act(Action::Mute { uuid, group, muted: !muted }, Kind::Mixer);
-                self.refresh(|_| false);
             }
             _ => return false,
         }
@@ -5922,24 +6020,13 @@ impl App {
     /// Mute key held for three seconds, Play/Pause held on the player.
     fn mute_all(&mut self) {
         let leads: Vec<String> = self.state.groups.iter().map(|g| g.coordinator.clone()).filter(|c| self.zone(c).is_some()).collect();
-        if leads.is_empty() {
+        if leads.is_empty() || leads.iter().any(|lead| self.reach_holds(tells_room(lead))) {
             return;
         }
         let muted = !leads.iter().all(|c| self.zone(c).is_some_and(|z| z.group_muted));
         for lead in &leads {
-            let members = self.zone(lead).map(|z| z.group_members.clone()).unwrap_or_default();
-            for zone in self.state.zones.iter_mut().filter(|z| z.uuid == *lead || members.contains(&z.uuid)) {
-                zone.muted = muted;
-                zone.group_muted = muted;
-            }
-            // This device is not a room of the backend's; it mutes itself.
-            if lead == LOCAL_UUID {
-                self.local_command("mute", &format!("{{\"muted\":{muted}}}"));
-                continue;
-            }
-            self.post(format!("/api/zones/{}/mute", encode(lead)), format!("{{\"muted\":{muted},\"group\":true}}"));
+            self.set_mute(lead, true, muted);
         }
-        self.refresh(|_| false);
     }
 
     /// One row of the volume page louder or softer, shown at once.
@@ -5947,7 +6034,7 @@ impl App {
         let Some(zone) = self.zone(uuid) else { return };
         let now = if group { zone.group_volume } else { zone.volume };
         let level = (now + by).clamp(0, 100);
-        if level == now {
+        if level == now || self.reach_holds(tells_room(uuid)) {
             return;
         }
         self.keep_slider(Slide::Volume(uuid.to_owned(), group), level as i64);
@@ -5978,7 +6065,9 @@ impl App {
                 return;
             }
         };
-        self.zone_post(&format!("transport/{action}"), String::new());
+        if !self.reach_holds(Tells::Room) {
+            self.zone_post(&format!("transport/{action}"), String::new());
+        }
     }
 
     fn play(&mut self, item: &Item, how: How) {
@@ -6070,20 +6159,7 @@ impl App {
         }
         // Its place among the page's songs, in the service's order: rows
         // not read yet count, the row for the whole page does not.
-        let mut number = 0;
-        for entry in &list.entries {
-            match &entry.action {
-                Action::Item(item, _) => {
-                    number += 1;
-                    if item.id == song.id && item.uri == song.uri {
-                        return Some((page.clone(), number));
-                    }
-                }
-                _ if entry.hole => number += 1,
-                _ => {}
-            }
-        }
-        None
+        Some((page.clone(), list.number_of(|item| item.id == song.id && item.uri == song.uri)?))
     }
 
     /// Play from Here: shuffle off and repeat as it was, then the page
@@ -6549,6 +6625,7 @@ impl App {
     /// Something on the screen moves to say that a look is under way.
     fn looking_shown(&self) -> bool {
         match self.top() {
+            _ if self.reach_shown() => true,
             // The dots of "Searching..." and "Connecting..."
             _ if self.connecting_shown() => self.wifi.firmware.is_none() && !self.connecting_words().0.is_empty(),
             Screen::List(l) if l.kind == Kind::Wifi => true,
@@ -6817,6 +6894,11 @@ impl App {
     /// tried as they move, so they are heard and seen; the rest are sent
     /// once kept.
     fn slider_input(&mut self, input: Input) {
+        let Screen::Slider(slider) = self.top() else { return };
+        let tells = slider.slide.tells();
+        if matches!(input, Input::WheelClockwise | Input::WheelCounterclockwise) && self.reach_holds(tells) {
+            return;
+        }
         let Some(Screen::Slider(slider)) = self.stack.last_mut() else { return };
         match input {
             Input::WheelClockwise | Input::WheelCounterclockwise => {
@@ -6839,7 +6921,7 @@ impl App {
             // it was turned to kept.
             Input::Select | Input::Menu | Input::Back | Input::Home => {
                 let Some(Screen::Slider(slider)) = self.stack.pop() else { return };
-                if slider.unsent || matches!(slider.slide, Slide::SoundVolume | Slide::Brightness) {
+                if (slider.unsent && !self.out_of_reach(tells)) || matches!(slider.slide, Slide::SoundVolume | Slide::Brightness) {
                     self.keep_slider(slider.slide, slider.value);
                 }
                 if input == Input::Home {
@@ -6850,6 +6932,12 @@ impl App {
             Input::VolumeDown => self.change_volume(-KEY_VOLUME_STEP),
             _ => {}
         }
+    }
+
+    /// The slider in front was turned, and those it is for are still to hear
+    /// of it, and can.
+    fn slider_waits(&self) -> bool {
+        matches!(self.top(), Screen::Slider(s) if s.unsent && !self.out_of_reach(s.slide.tells()))
     }
 
     /// The picker for a time or a date, starting at what is set now.
@@ -6888,6 +6976,10 @@ impl App {
             Input::WheelCounterclockwise | Input::Previous => picker.step(-1),
             Input::Select | Input::PlayPause => {
                 if !picker.press() && input == Input::Select {
+                    return;
+                }
+                let tells = picker.goes.tells();
+                if self.reach_holds(tells) {
                     return;
                 }
                 let Some(Screen::Picker(picker)) = self.stack.pop() else { return };
@@ -8088,10 +8180,15 @@ impl App {
     }
 
     /// What a page says went wrong, in the reader's words where Sonora has
-    /// them (its `worded`, lib/api.js).
+    /// them (its `worded`, lib/api.js). A service that has closed down says
+    /// that, and leaves out where else to go to remove it.
     fn page_error(&self, page: &serde_json::Value) -> String {
         let is = |k: &str| page.pointer(&format!("/error/{k}")).and_then(|v| v.as_bool()).unwrap_or(false);
         let text = |at: &str| page.pointer(at).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+        let ended = text("/error/ended");
+        if !ended.is_empty() {
+            return ended;
+        }
         let key = match (is("system_login_refused"), is("refuses_caller")) {
             (true, _) => Key::SystemLoginRefused,
             (_, true) => Key::RefusesSonora,
@@ -8100,14 +8197,38 @@ impl App {
         strings::fill(self.t(key), &[("service", &text("/service/name"))])
     }
 
-    /// The row that removes a service that has ended from the system being
+    /// The row that takes a service that has closed down off the system being
     /// browsed, if that has it. It opens the question My Services asks.
     fn remove_ended(&self, sid: i64) -> Option<Entry> {
         let room = self.browse_room();
         let household = self.state.households.iter().find(|h| h.zone_uuids.iter().any(|u| *u == room))?.id.clone();
         let account = self.account_here(&household, sid);
-        self.service(&household, sid, &account, true).filter(|s| s.get("on_system").and_then(|v| v.as_bool()) == Some(true))?;
-        Some(Entry::opens(self.t(Key::RemoveFromSonos), Kind::ServiceRemove(household, sid, account)))
+        let service = self.service(&household, sid, &account, true)?;
+        let is = |k: &str| service.get(k).and_then(|v| v.as_bool()) == Some(true);
+        (is("ended") && is("on_system")).then(|| Entry::opens(self.t(Key::RemoveFromSonos), Kind::ServiceRemove(household, sid, account)))
+    }
+
+    /// Close the pages of services no longer on their system, as when one
+    /// was taken off it from another controller (CR300's Library goes back
+    /// to its start). What was opened over them stays.
+    fn close_gone_services(&mut self) {
+        let room = self.browse_room();
+        let here = self.state.households.iter().find(|h| h.zone_uuids.iter().any(|u| *u == room)).map(|h| h.id.clone()).unwrap_or_default();
+        let services = &self.services;
+        let has = |household: &str, sid: i64| {
+            let system = services.as_array().into_iter().flatten().find(|h| h.get("household").and_then(|v| v.as_str()) == Some(household));
+            // A system that lists none has not said yet.
+            let in_use = system.and_then(|h| h.get("in_use")).and_then(|v| v.as_array()).filter(|l| !l.is_empty());
+            in_use.is_none_or(|l| l.iter().any(|s| s.get("id").and_then(|v| v.as_i64()) == Some(sid)))
+        };
+        self.stack.retain(|screen| match screen {
+            Screen::List(l) => match &l.kind {
+                Kind::Service { sid, .. } | Kind::SearchBy(Some(sid)) | Kind::SearchResults { sid: Some(sid), .. } => has(&here, *sid),
+                Kind::ServiceMenu(household, sid, _) | Kind::ServiceRemove(household, sid, _) => has(household, *sid),
+                _ => true,
+            },
+            _ => true,
+        });
     }
 
     /// What was searched: the category picked, or all of the source.
@@ -8590,12 +8711,17 @@ impl App {
         self.settings.room_name = self.zone(&self.room).map(|z| z.name.clone()).unwrap_or_default();
         self.settings_dirty = true;
         self.sync_position();
+        self.reach_hand();
     }
 
     // ---- input ----
 
     fn push(&mut self, kind: Kind, title: String, subject: Option<Box<Item>>) {
         let title = self.system_title(&kind).unwrap_or(title);
+        // A list that opens is not being edited, whatever was left on.
+        if self.lib_edit.as_ref() == Some(&kind) {
+            self.lib_edit = None;
+        }
         // The cover goes from beside the menu to its place by the words.
         if kind == Kind::Lyrics && self.settings.lyrics_agreed && matches!(self.top(), Screen::List(l) if l.kind == Kind::NowMenu) {
             self.cover_fly = Some((true, 0.0));
@@ -8790,9 +8916,11 @@ impl App {
 
     pub fn input(&mut self, input: Input) {
         // A button press ticks the motor; the wheel's steps and the game's
-        // keys do not, nor any key of a locked controller, and the power key
-        // has its own work.
-        let button = !self.locked && !matches!(input, Input::WheelClockwise | Input::WheelCounterclockwise | Input::Power | Input::PowerHeld | Input::Pad(..));
+        // keys do not, nor any key that a locked controller or one out of
+        // reach of its speakers does nothing with, and the power key has its
+        // own work.
+        let heard = !self.locked && (!self.reach_shown() || self.reach_takes(input));
+        let button = heard && !matches!(input, Input::WheelClockwise | Input::WheelCounterclockwise | Input::Power | Input::PowerHeld | Input::Pad(..));
         if button && !matches!(self.top(), Screen::Game) {
             self.tick_motor();
         }
@@ -8802,7 +8930,9 @@ impl App {
         // A detent ticks only where it turns something: not at the end of a
         // list or a slider, nor on a page with nothing to turn.
         let turned = matches!(input, Input::WheelClockwise | Input::WheelCounterclockwise).then(|| (self.wheel_mark(), self.wheel_run.2 < 0.045));
+        let asked = self.requests.len();
         self.input_here(input);
+        self.reach_waits(asked);
         if let Some((_, soft)) = turned.filter(|(was, _)| *was != self.wheel_mark()) {
             self.sound(Sound::Detent { soft });
         }
@@ -8906,6 +9036,7 @@ impl App {
         // Held, the power key asks whether to lock, turn off, or restart,
         // over whatever is in front.
         if input == Input::PowerHeld {
+            self.reach_under_menu();
             if !matches!(self.top(), Screen::List(l) if l.kind == Kind::PowerMenu) {
                 if self.scene_form.is_some() {
                     self.scene_close();
@@ -8930,6 +9061,9 @@ impl App {
         // The offer of a new version has only just come into sight: this
         // was meant for what it covers.
         if self.offer_unseen() && matches!(input, Input::Select | Input::Menu | Input::Back | Input::Home) {
+            return;
+        }
+        if self.reach_shown() && self.reach_input(input) {
             return;
         }
         let input = match input {
@@ -8986,9 +9120,6 @@ impl App {
             if let Some(zone) = self.controlled() {
                 let uuid = zone.uuid.clone();
                 let muted = zone.muted;
-                if let Some(z) = self.state.zones.iter_mut().find(|z| z.uuid == uuid) {
-                    z.muted = !muted;
-                }
                 self.volume_shown = VOLUME_SHOWN;
                 self.dirty = true;
                 return self.act(Action::Mute { uuid, group: false, muted: !muted }, Kind::NowMenu);
@@ -9044,6 +9175,10 @@ impl App {
                     self.pop()
                 }
                 Outcome::Done => {
+                    let tells = entry.purpose.tells();
+                    if self.reach_holds(tells) {
+                        return;
+                    }
                     let Some(Screen::Entry(entry)) = self.stack.pop() else { return };
                     if entry.purpose == Purpose::DoomName {
                         return self.doom_named(Some(entry.text.trim()));
@@ -9293,6 +9428,9 @@ impl App {
                 Input::WheelClockwise | Input::WheelCounterclockwise if snooze && stop => self.clock_chip = 1 - self.clock_chip.min(1),
                 Input::Select | Input::Menu => {
                     let ringing = self.ringing().map(|z| z.uuid.clone());
+                    if (snooze || stop) && self.reach_holds(Tells::Speakers) {
+                        return;
+                    }
                     match (ringing, snooze, stop) {
                         (Some(uuid), true, _) if self.clock_chip == 0 || !stop => {
                             self.post(format!("/api/zones/{}/alarm/snooze", encode(&uuid)), "{\"duration\":\"0:09:00\"}".to_owned());
@@ -9357,18 +9495,19 @@ impl App {
                 if let Some(engine) = &mut self.motion {
                     engine.pass(list.drum.focus() as i32 - was as i32);
                 }
-                let want = list.want_page(PAGE, PAGE_AHEAD);
-                if let Some(start) = want {
-                    let Some(Screen::List(mut list)) = self.stack.pop() else { return };
-                    self.fetch(&mut list, start);
-                    self.stack.push(Screen::List(list));
-                }
+                self.read_on();
             }
             Input::Select | Input::Menu => {
                 let Screen::List(list) = self.top() else { return };
                 let Some(entry) = list.focused() else { return };
                 if entry.dim {
                     return;
+                }
+                // Another song may have an old row's number by now: what goes
+                // by that waits until the row has been read again.
+                let by_number = matches!(entry.action, Action::Jump(_)) || self.lib_edit.as_ref() == Some(&list.kind);
+                if entry.old && by_number {
+                    return self.read_on();
                 }
                 let (action, kind) = (entry.action.clone(), list.kind.clone());
                 // OK held does what a press does: holding it opens a
@@ -9379,7 +9518,19 @@ impl App {
         }
     }
 
+    /// Read the page of the list in front that the wheel wants next.
+    fn read_on(&mut self) {
+        let Screen::List(list) = self.top() else { return };
+        let Some(start) = list.want_page(PAGE, PAGE_AHEAD) else { return };
+        let Some(Screen::List(mut list)) = self.stack.pop() else { return };
+        self.fetch(&mut list, start);
+        self.stack.push(Screen::List(list));
+    }
+
     pub(crate) fn act(&mut self, action: Action, from: Kind) {
+        if self.reach_holds_action(&action) {
+            return;
+        }
         match action {
             Action::None => {}
             Action::Cancel => self.pop(),
@@ -9451,9 +9602,11 @@ impl App {
             }
             Action::Item(item, _) if self.lib_edit.as_ref() == Some(&from) && lib_list(&from).is_some() => {
                 // In edit mode a row asks what to do with it.
-                let at = self.lib_items.iter().position(|i| i.id == item.id && i.title == item.title).map_or(0, |n| n + 1);
-                let Some(which) = lib_list(&from) else { return };
-                if at > 0 {
+                let at = match self.top() {
+                    Screen::List(l) => l.number_of(|i| i.id == item.id && i.title == item.title),
+                    _ => None,
+                };
+                if let (Some(which), Some(at)) = (lib_list(&from), at) {
                     let title = item.title.clone();
                     self.push(Kind::LibRow(which, at), title, Some(item));
                 }
@@ -9978,13 +10131,7 @@ impl App {
                 self.mixer_held = if self.mixer_held.as_ref() == Some(&target) { None } else { Some(target) };
                 self.refresh(|_| false);
             }
-            Action::Mute { uuid, muted, .. } if uuid == LOCAL_UUID => {
-                self.local_command("mute", &format!("{{\"muted\":{muted}}}"));
-                self.refresh(|_| false);
-            }
-            Action::Mute { uuid, group, muted } => {
-                self.post(format!("/api/zones/{}/mute", encode(&uuid)), format!("{{\"muted\":{muted},\"group\":{group}}}"));
-            }
+            Action::Mute { uuid, group, muted } => self.set_mute(&uuid, group, muted),
             Action::Mixer => {
                 let Some(zone) = self.controlled() else { return };
                 if zone.group_members.len() > 1 {
@@ -10292,10 +10439,11 @@ impl App {
         }
         let real_dt = real_dt.max(0.0);
         let dt = real_dt.min(0.25);
+        let reach_moves = self.tick_reach(real_dt);
         self.fm_watch();
         let playing = self.controlled().is_some_and(|z| now_lines::playing(&z.transport));
         self.silent_for = if playing { 0.0 } else { self.silent_for + real_dt };
-        let mut dirty = std::mem::take(&mut self.dirty);
+        let mut dirty = std::mem::take(&mut self.dirty) | reach_moves;
         dirty |= self.tick_picked(real_dt);
         // Left alone, Now Playing's menu goes and the cover takes the
         // screen, as CR300's does.
@@ -10596,14 +10744,12 @@ impl App {
             dirty = true;
         }
         // A slider's value goes once the wheel has rested on it.
-        if self.wheel_run.2 >= SLIDER_SETTLE {
+        if self.wheel_run.2 >= SLIDER_SETTLE && self.slider_waits() {
             if let Some(Screen::Slider(slider)) = self.stack.last_mut() {
-                if slider.unsent {
-                    slider.unsent = false;
-                    let (slide, value) = (slider.slide.clone(), slider.value);
-                    self.keep_slider(slide, value);
-                    dirty = true;
-                }
+                slider.unsent = false;
+                let (slide, value) = (slider.slide.clone(), slider.value);
+                self.keep_slider(slide, value);
+                dirty = true;
             }
         }
         self.tick_link(real_dt);
@@ -10773,7 +10919,7 @@ impl App {
         // the glide's pace.
         let toast_moving = self.toast_left > TOAST_SHOWN - TOAST_IN || self.toast_leaving.is_some();
         let turning = self.ghost.borrow().is_some() || self.stage_move.is_some() || self.came_in < COME_IN_ALL || toast_moving || (self.format_open > 0.0 && self.format_open < 1.0) || (self.volume_rise > 0.0 && self.volume_rise < 1.0) || (self.percent_open > 0.0 && self.percent_open < 1.0) || self.spin.is_some() || (self.spin_dim > 0.0 && self.spin_dim < 1.0);
-        moving || turning || self.fading.is_some() || self.motion_page.left.is_some()
+        moving || turning || self.reach_fading() || self.fading.is_some() || self.motion_page.left.is_some()
     }
 
     /// How soon the app has something to do or to draw, in seconds.
@@ -10797,7 +10943,7 @@ impl App {
             return Some(if self.dirty { 0.0 } else { 0.01 });
         }
         let turning = self.ghost.borrow().is_some() || self.stage_move.is_some() || self.came_in < COME_IN_ALL || (self.format_open > 0.0 && self.format_open < 1.0) || (self.volume_rise > 0.0 && self.volume_rise < 1.0) || (self.percent_open > 0.0 && self.percent_open < 1.0) || self.spin.is_some() || self.spin_dim > 0.0 || (self.say_on.0 != 0 && self.say_age < SAY_IN);
-        if self.dirty || moving || turning || self.fading.is_some() || self.motion_page.left.is_some() || self.boot.is_some() || self.setup.as_ref().is_some_and(|s| s.moving()) {
+        if self.dirty || moving || turning || self.reach_fading() || self.fading.is_some() || self.motion_page.left.is_some() || self.boot.is_some() || self.setup.as_ref().is_some_and(|s| s.moving()) {
             return Some(0.0);
         }
         if self.ring_shown() {
@@ -10808,10 +10954,8 @@ impl App {
                 return Some((home_ring::SELECT_REST - self.wheel_run.2).max(0.01));
             }
         }
-        if let Screen::Slider(slider) = self.top() {
-            if slider.unsent {
-                return Some((SLIDER_SETTLE - self.wheel_run.2).max(0.01));
-            }
+        if self.slider_waits() {
+            return Some((SLIDER_SETTLE - self.wheel_run.2).max(0.01));
         }
         if let Screen::List(list) = self.top() {
             if list.kind == Kind::FmTune && self.fm_dialing && self.wheel_run.2 < fm_radio::DIAL_REST {
@@ -10843,6 +10987,9 @@ impl App {
             sooner(self.volume_shown);
         }
         if let Some(t) = self.offer_wake() {
+            sooner(t);
+        }
+        if let Some(t) = self.reach_wake() {
             sooner(t);
         }
         if self.menu_can_go() {
@@ -11056,6 +11203,9 @@ impl App {
                 wanted.push((art_path(&item.art, PREVIEW_ART), PREVIEW_ART));
             }
         }
+        // Off the network a picture waits: one that failed is not asked for
+        // again.
+        let reaches = self.reaches();
         for (path, size) in wanted {
             let id = Self::art_id(&path);
             if path == crate::fm::COVER_PATH {
@@ -11068,6 +11218,7 @@ impl App {
             }
             match self.art.get_mut(&id) {
                 Some(slot) => slot.1 = self.frame,
+                None if !reaches => {}
                 None => {
                     self.art.insert(id, (Art::Asked, self.frame));
                     self.requests.push(Request::Art { id, path, size });
@@ -11248,24 +11399,6 @@ fn sleep_clock(left: i64) -> String {
 
 fn slide_row(title: &str, slide: Slide, value: String) -> Entry {
     Entry { mark: Mark::Opens, ..Entry::new(title, Action::Slide(slide)) }.value(value)
-}
-
-/// Whether the service a page was asked of has ended. Sonos answers for those
-/// itself, from an address of its own, and says no more than that.
-fn has_ended(page: &serde_json::Value) -> bool {
-    page.pointer("/service/provider").and_then(|p| p.as_str()) == Some("reaper.ws.sonos.com")
-}
-
-/// The first sentence of `words`, or all of them where there is one.
-pub(crate) fn first_sentence(words: &str) -> &str {
-    let mut next = words.char_indices().peekable();
-    while let Some((_, c)) = next.next() {
-        let (end, space) = next.peek().map_or((words.len(), true), |(at, c)| (*at, c.is_whitespace()));
-        if c == '\u{3002}' || (matches!(c, '.' | '!' | '?') && space) {
-            return &words[..end];
-        }
-    }
-    words
 }
 
 /// Which of the four kinds a style is: dark, light, dark in motion, light

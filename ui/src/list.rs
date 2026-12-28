@@ -274,6 +274,54 @@ impl Kind {
         matches!(self, Kind::WifiStatus | Kind::AboutPlayer(_))
     }
 
+    /// True for pages about the player itself, which are of use with no
+    /// speaker in reach.
+    pub fn of_player(&self) -> bool {
+        matches!(
+            self,
+            Kind::Settings
+                | Kind::Controller
+                | Kind::ControllerAdvanced
+                | Kind::Styles
+                | Kind::StyleGroup(_)
+                | Kind::SoundsPage
+                | Kind::HapticsChoices
+                | Kind::Languages
+                | Kind::TimeZones
+                | Kind::PowerSettings
+                | Kind::DisplaySleepPair
+                | Kind::DisplaySleepChoices(_)
+                | Kind::KeepNowPair
+                | Kind::KeepNowChoices(_)
+                | Kind::DeviceSleepChoices
+                | Kind::PowerAsk(_)
+                | Kind::PowerMenu
+                | Kind::Wifi
+                | Kind::WifiStatus
+                | Kind::NetworkMenu(_)
+                | Kind::ForgetNetworkAsk(_)
+                | Kind::Bluetooth
+                | Kind::Output
+                | Kind::BtDevice(_)
+                | Kind::BtForgetAsk(_)
+                | Kind::BtPairAsk
+                | Kind::FmRadio
+                | Kind::FmTune
+                | Kind::LocalRefused(_)
+                | Kind::Doom
+                | Kind::DoomLeave
+                | Kind::Updates
+                | Kind::UpdateOffer
+                | Kind::UpdateChanges
+                | Kind::Usage
+                | Kind::UsageAsk
+                | Kind::UsageSent
+                | Kind::About
+                | Kind::AboutSonora
+                | Kind::Licenses
+        )
+    }
+
     /// True for lists whose rows come from the backend.
     pub fn fetched(&self) -> bool {
         matches!(
@@ -281,6 +329,23 @@ impl Kind {
             Kind::Queue | Kind::Favorites | Kind::Playlists | Kind::SavedRadio | Kind::Browse(_) | Kind::Services | Kind::Service { .. } | Kind::Alarms | Kind::SearchResults { .. } | Kind::PlaylistPick | Kind::ServicePlaylists(_) | Kind::PickCity(_) | Kind::Scenes | Kind::MyServices(_) | Kind::AvailableServices(_)
         ) || matches!(self, Kind::SearchBy(Some(_)))
     }
+}
+
+/// Who has to hear of a press for it to do anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tells {
+    /// No speaker: a page opens, or something of the player's own changes.
+    Nobody,
+    /// The room in hand, which may be the player itself.
+    Room,
+    /// A speaker, or what the speakers and their services keep.
+    Speakers,
+}
+
+/// What is asked of this room alone: nothing of a speaker, where it is the
+/// player itself.
+pub(crate) fn tells_room(uuid: &str) -> Tells {
+    if uuid == crate::app::LOCAL_UUID { Tells::Nobody } else { Tells::Speakers }
 }
 
 /// A room setting chosen from a list of values.
@@ -340,6 +405,18 @@ pub enum Slide {
     Volume(String, bool),
     /// A room's volume, bass or treble in the scene being edited.
     SceneLevel(usize, String, &'static str),
+}
+
+impl Slide {
+    pub fn tells(&self) -> Tells {
+        match self {
+            // The last two are of an alarm or a scene not saved yet.
+            Slide::SoundVolume | Slide::Brightness | Slide::AlarmVolume | Slide::SceneLevel(..) => Tells::Nobody,
+            Slide::Seek => Tells::Room,
+            Slide::Volume(uuid, _) => tells_room(uuid),
+            Slide::Tone(..) | Slide::Setting(..) | Slide::Eq(..) => Tells::Speakers,
+        }
+    }
 }
 
 /// A row of Info & Options.
@@ -605,6 +682,142 @@ pub enum Action {
     Host(HostAction),
 }
 
+impl Action {
+    /// Every action is named here: one that is not known to leave the
+    /// speakers alone must not go out while they can't be reached.
+    pub fn tells(&self) -> Tells {
+        match self {
+            Action::SeekTo(_)
+            | Action::Play(..)
+            | Action::PlayFrom { .. }
+            | Action::Jump(_)
+            | Action::RemoveTrack(_)
+            | Action::ClearQueue
+            | Action::MoveTrack(..)
+            | Action::StopRoom
+            | Action::Shuffle
+            | Action::Repeat
+            | Action::Crossfade
+            | Action::Rate(_)
+            | Action::TvToggle(_)
+            | Action::Sleep(_)
+            | Action::LineIn(_) => Tells::Room,
+
+            Action::SaveQueueOver(..)
+            | Action::SceneTry
+            | Action::SceneEndTry
+            | Action::SceneSave
+            | Action::SceneApply(_)
+            | Action::SceneEnd(_)
+            | Action::SceneRemove(_)
+            | Action::PartyMode
+            | Action::ToggleMember(_)
+            | Action::RoomPatch { .. }
+            | Action::PairRooms(..)
+            | Action::SeparateRooms(_)
+            | Action::PlayerColor(..)
+            | Action::StartSpeakerUpdate(..)
+            | Action::StartLink
+            | Action::RemoveService { .. }
+            | Action::TimePatch { .. }
+            | Action::LibraryPatch { .. }
+            | Action::RemoveShare(..)
+            | Action::InfoDo(_)
+            | Action::AddToPlaylist(..)
+            | Action::AddToServicePlaylist(..)
+            | Action::AlarmSave
+            | Action::AlarmDelete
+            | Action::Alarm(..)
+            | Action::StopAlarm(_)
+            | Action::SetCity(..)
+            | Action::AccountSignOut => Tells::Speakers,
+
+            Action::SceneQuietEnd(end) => if *end { Tells::Speakers } else { Tells::Nobody },
+            Action::LibDo(_, _, what) => match what {
+                LibDo::Remove | LibDo::Up | LibDo::Down => Tells::Speakers,
+                // A keyboard, or a question, comes first.
+                LibDo::Rename | LibDo::Delete => Tells::Nobody,
+            },
+            Action::Mute { uuid, .. } => tells_room(uuid),
+            Action::InSystem(_, action) => action.tells(),
+
+            Action::None
+            | Action::LyricsAgree
+            | Action::SetSounds(_)
+            | Action::ToggleContributing
+            | Action::FolderSort(_)
+            | Action::SaveQueue
+            | Action::SaveQueueNew
+            | Action::SceneOpen(_)
+            | Action::SceneForm(_)
+            | Action::DoomOpen
+            | Action::DoomFetch
+            | Action::DoomLeave(_)
+            | Action::Slide(_)
+            | Action::DisplaySleepSet(..)
+            | Action::HapticsSet(_)
+            | Action::KeepNowSet(..)
+            | Action::DeviceSleepSet(_)
+            | Action::Cancel
+            | Action::Room(_)
+            | Action::Open(..)
+            | Action::Item(..)
+            | Action::Whole
+            | Action::RoomType(..)
+            | Action::SearchAllServices
+            | Action::TypeShare(_)
+            | Action::OpenClock
+            | Action::OpenInfo(_)
+            | Action::NewPlaylist
+            | Action::EditAlarm(_)
+            | Action::AlarmSet(_)
+            | Action::AlarmFrequency
+            | Action::AlarmFrequencyDone
+            | Action::AlarmDiscard
+            | Action::AlarmUseMusic
+            | Action::SearchIn { .. }
+            | Action::ToNow
+            | Action::OpenService { .. }
+            | Action::Mixer
+            | Action::QueueEdit
+            | Action::LibEdit
+            | Action::Lock
+            | Action::ChangeLocation
+            | Action::Pick(_)
+            | Action::SleepFor(_)
+            | Action::Style(_)
+            | Action::Locale(_)
+            | Action::Network(_)
+            | Action::JoinNetwork(_)
+            | Action::OtherNetwork
+            | Action::NetworkPassword(_)
+            | Action::ForgetNetwork(_)
+            | Action::BtPower
+            | Action::BtScan
+            | Action::BtPair(_)
+            | Action::BtConnect(_)
+            | Action::BtDisconnect(_)
+            | Action::BtForget(_)
+            | Action::BtConfirm(_)
+            | Action::OutputJack
+            | Action::OutputBluetooth(_)
+            | Action::FmScan
+            | Action::FmPlay(_)
+            | Action::HoldVolume(..)
+            | Action::TimeZone(_)
+            | Action::UpdateNow
+            | Action::Usage(_)
+            | Action::SplitRings
+            | Action::AccountSignIn
+            | Action::InvertWheel
+            | Action::FrameRate
+            | Action::BatteryPercent
+            | Action::Debug
+            | Action::Host(_) => Tells::Nobody,
+        }
+    }
+}
+
 /// Things only the machine the app runs on can do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostAction {
@@ -682,6 +895,9 @@ pub struct Entry {
     pub head: bool,
     /// The place of a row not read yet, in a list gone to part way down.
     pub hole: bool,
+    /// Read before the list was last read again from its start. It is shown
+    /// until its page has been read again too.
+    pub old: bool,
     /// What the setting does, shown at the left while its row is on the
     /// line (CR300's data-c3-say).
     pub say: String,
@@ -692,7 +908,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(title: impl Into<String>, action: Action) -> Entry {
-        Entry { title: title.into(), detail: String::new(), value: String::new(), mark: Mark::None, art: String::new(), action, dim: false, chip: None, picture: None, stencil: None, glyph: None, bare: false, item: false, glyph_lit: false, lit: false, go: false, bar: None, held: false, trail_picture: None, initials: String::new(), parts: Vec::new(), endless: false, note: String::new(), note_glyph: false, head: false, hole: false, say: String::new(), waits: false }
+        Entry { title: title.into(), detail: String::new(), value: String::new(), mark: Mark::None, art: String::new(), action, dim: false, chip: None, picture: None, stencil: None, glyph: None, bare: false, item: false, glyph_lit: false, lit: false, go: false, bar: None, held: false, trail_picture: None, initials: String::new(), parts: Vec::new(), endless: false, note: String::new(), note_glyph: false, head: false, hole: false, old: false, say: String::new(), waits: false }
     }
 
     /// What is waited for, until it comes.
@@ -916,6 +1132,16 @@ pub struct ListScreen {
     /// Where the next page starts, if there is one.
     pub next: Option<usize>,
     pub fetching: bool,
+    /// Where the page last asked for starts.
+    pub reading: usize,
+    /// Rows of the list's own, before those of what it lists: Search, or
+    /// All Songs.
+    pub heads: usize,
+    /// How much further down a row is here than in what the list was read
+    /// from, for the rows of its own and the shelves laid out in it.
+    pub shift: usize,
+    /// Its own title, while it is being edited and its heading says so.
+    pub plain: Option<String>,
     pub total: usize,
     /// Shown in place of rows when the list could not be read, or beside
     /// the ones it has all the same.
@@ -958,6 +1184,10 @@ impl ListScreen {
             loading: false,
             next: None,
             fetching: false,
+            reading: 0,
+            heads: 0,
+            shift: 0,
+            plain: None,
             total: 0,
             message: String::new(),
             failed: false,
@@ -972,6 +1202,28 @@ impl ListScreen {
         }
     }
 
+    /// Which of what is listed the wheel is on, and how many there are.
+    pub fn count(&self) -> String {
+        if self.total == 0 {
+            return String::new();
+        }
+        format!("{} / {}", (self.drum.focus() + 1).saturating_sub(self.heads).clamp(1, self.total), self.total)
+    }
+
+    /// The rows of what is listed, each with its place on the page: without
+    /// the list's own rows before them, and Edit after them.
+    pub fn listed(&self) -> impl Iterator<Item = (usize, &Entry)> {
+        self.entries.iter().enumerate().skip(self.heads).filter(|(_, e)| !e.head && e.action != Action::LibEdit)
+    }
+
+    /// Which of what is listed an item is, counting from one. It is the one
+    /// the wheel is on, if that will do: a playlist may have a song twice.
+    pub fn number_of(&self, same: impl Fn(&Item) -> bool) -> Option<usize> {
+        let is = |e: &Entry| matches!(&e.action, Action::Item(item, _) if same(item));
+        let row = if self.focused().is_some_and(is) { self.drum.focus() } else { self.entries.iter().position(is)? };
+        Some(self.entries[..=row].iter().filter(|e| e.hole || matches!(e.action, Action::Item(..))).count())
+    }
+
     /// Whether the page has a row that says something is waited for.
     pub fn waiting(&self) -> bool {
         (self.loading && self.entries.is_empty()) || self.entries.iter().any(|e| e.waits)
@@ -979,12 +1231,13 @@ impl ListScreen {
 
     /// Where each letter starts: the backend's places, or the rows'.
     pub fn letter_starts(&self) -> Vec<(char, usize)> {
-        let rows: Vec<(usize, &str)> = self.entries.iter().enumerate().filter(|(_, e)| !e.hole && !e.head).map(|(i, e)| (i, e.title.as_str())).collect();
-        crate::letters::starts(&self.letters, &rows)
+        let given: Vec<(char, usize)> = self.letters.iter().map(|(letter, at)| (*letter, at + self.heads)).collect();
+        let rows: Vec<(usize, &str)> = self.listed().filter(|(_, e)| !e.hole).map(|(i, e)| (i, e.title.as_str())).collect();
+        crate::letters::starts(&given, &rows)
     }
 
     /// The page the wheel wants read next, `page` rows long: the rows not
-    /// read nearest the focus within `ahead` rows, or past the end.
+    /// read, or old, nearest the focus within `ahead` rows, or past the end.
     pub fn want_page(&self, page: usize, ahead: usize) -> Option<usize> {
         if self.fetching {
             return None;
@@ -993,8 +1246,12 @@ impl ListScreen {
         let len = self.entries.len();
         let lo = f.saturating_sub(ahead);
         let hi = (f + ahead).min(len);
-        let near = (lo..hi).filter(|i| self.entries[*i].hole).min_by_key(|i| i.abs_diff(f));
+        let near = (lo..hi).filter(|i| self.entries[*i].hole || self.entries[*i].old).min_by_key(|i| i.abs_diff(f));
         if let Some(i) = near {
+            // An old row's own page.
+            if self.entries[i].old {
+                return Some(i.saturating_sub(self.shift) / page * page);
+            }
             // The run of rows not read that it is in.
             let (mut a, mut b) = (i, i + 1);
             while a > 0 && self.entries[a - 1].hole {
@@ -1007,7 +1264,8 @@ impl ListScreen {
             // wheel comes down into it, the page ending at its foot when it
             // comes up.
             let from_foot = f >= b || (f >= a && b - f <= f - a);
-            return Some(if from_foot { a.max(b.saturating_sub(page)) } else { a });
+            let row = if from_foot { a.max(b.saturating_sub(page)) } else { a };
+            return Some(row.saturating_sub(self.heads));
         }
         self.next.filter(|_| f + ahead >= len)
     }
@@ -1083,7 +1341,7 @@ impl ListScreen {
         if self.kind != Kind::Rooms {
             let heading = TextStyle { size: 19.0, weight: 400, color: style.ink };
             let aside = TextStyle { size: 12.0, weight: 400, color: style.ink.alpha(0.72) };
-            let count = if self.total > 0 { format!("{} / {}", (self.drum.focus() + 1).min(self.total), self.total) } else { String::new() };
+            let count = self.count();
             let count_w = if count.is_empty() { 0.0 } else { fonts.draw_right(list, &count, w - 16.0, top + 22.0, aside) + 12.0 };
             let title = fonts.fit(&self.title, heading, w - 30.0 - count_w);
             fonts.draw(list, &title, 14.0, top + HEADING_H / 2.0 + 19.0 * BASELINE_SHIFT, heading);
