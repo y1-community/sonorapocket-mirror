@@ -191,7 +191,7 @@ impl Host {
             match (&self.client, request) {
                 (Some(_), Request::Post { path, body }) if self.read_only => {
                     eprintln!("not sent: POST {path} {body}");
-                    self.app.event(Event::Level { path, body, taken: true });
+                    self.app.event(Event::Answered { path, body, taken: true });
                 }
                 (Some(_), Request::Delete { path }) if self.read_only => eprintln!("not sent: DELETE {path}"),
                 (Some(_), Request::Put { path, body }) if self.read_only => eprintln!("not sent: PUT {path} {body}"),
@@ -201,7 +201,7 @@ impl Host {
                 (Some(client), request) => client.send(request),
                 // The made-up household answers reads, takes every level
                 // without a word of it, and ignores the rest.
-                (None, Request::Post { path, body }) => self.app.event(Event::Level { path, body, taken: true }),
+                (None, Request::Post { path, body }) => self.app.event(Event::Answered { path, body, taken: true }),
                 (None, Request::Get { token, path }) => {
                     let staged = self.staged(&path).map(|body| Ok(body.to_owned()));
                     if matches!(&staged, Some(Ok(body)) if body.is_empty()) {
@@ -210,10 +210,13 @@ impl Host {
                     self.app.event(Event::Reply { token, result: staged.unwrap_or_else(|| sample::reply(&path)).map(cover::reply) });
                     any = true;
                 }
-                (None, Request::Art { id, path, size }) => {
-                    let staged = self.staged(&path).and_then(|body| body.strip_prefix("file:"));
-                    let image = match staged {
-                        Some(file) => std::fs::read(file).ok().and_then(|bytes| sonora_client::decode_art(&bytes, size, false)),
+                (None, Request::Art { id, path, size, square }) => {
+                    let staged = self.staged(&path);
+                    if staged.is_some_and(|body| body.is_empty()) {
+                        continue;
+                    }
+                    let image = match staged.and_then(|body| body.strip_prefix("file:")) {
+                        Some(file) => std::fs::read(file).ok().and_then(|bytes| sonora_client::decode_art(&bytes, size, square)),
                         None => cover::picture(&path, size),
                     };
                     self.app.event(Event::Art { id, image });

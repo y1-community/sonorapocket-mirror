@@ -14,6 +14,8 @@ use crate::model::{Item, Transport};
 pub struct Info {
     /// A browsed row; None for what plays in the room in hand.
     pub item: Option<Item>,
+    /// About what plays: its picture is the cover.
+    pub playing: bool,
     /// What the page reads from: the item's own lines, or the transport's.
     pub title: String,
     pub artist: String,
@@ -58,6 +60,12 @@ pub struct Info {
 pub fn sid_of(uri: &str) -> i64 {
     let query = uri.split_once('?').map(|(_, q)| q).unwrap_or("");
     query.split('&').find_map(|p| p.strip_prefix("sid=")).and_then(|s| s.parse().ok()).unwrap_or(0)
+}
+
+/// The number of the account in a URI's `sn=`, or nothing.
+pub fn account_of(uri: &str) -> &str {
+    let query = uri.split_once('?').map(|(_, q)| q).unwrap_or("");
+    query.split('&').find_map(|p| p.strip_prefix("sn=")).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).unwrap_or("")
 }
 
 /// The id a service knows an item by, from the URI the speakers play it

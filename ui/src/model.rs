@@ -176,6 +176,10 @@ pub struct Transport {
     pub can_repeat_one: Option<bool>,
     pub can_crossfade: bool,
     pub service_name: String,
+    /// S1 or S2, for This device where both are found: the system whose
+    /// account the music comes from. The backend doesn't send it.
+    #[serde(skip)]
+    pub service_system: String,
     pub container_title: String,
     /// The album or playlist the queue holds alone, where the backend saw
     /// it handed over: the name Save Queue offers.
@@ -368,6 +372,10 @@ pub struct Item {
     /// A favorite album or playlist, as the service names it, to open there.
     pub browse_id: String,
     pub service_id: Option<i64>,
+    /// Whose account a row of this player's own list is, where its service
+    /// has more than one.
+    #[serde(deserialize_with = "or_default")]
+    pub sn: String,
     pub origin: String,
     /// What a service says of a book or an episode.
     #[serde(deserialize_with = "or_default")]
@@ -597,9 +605,9 @@ pub enum Request {
     DeleteFor { token: u64, path: String, body: String },
     /// A read whose JSON answer comes back as `Event::Reply` with `token`.
     Get { token: u64, path: String },
-    /// A picture, wanted no larger than `size` pixels a side. `path` is a
-    /// backend path.
-    Art { id: ImageId, path: String, size: u32 },
+    /// A picture, wanted no larger than `size` pixels a side, and with
+    /// `square` only the middle of one that is not. `path` is a backend path.
+    Art { id: ImageId, path: String, size: u32, square: bool },
     /// The words of a song, from LRCLIB; the answer comes back as
     /// `Event::Reply` with `token`, its body `lyrics::encode`d.
     Lyrics { token: u64, song: crate::lyrics::Song },
@@ -712,10 +720,11 @@ pub enum Event {
     SceneQuiet { key: String, name: String, over: bool },
     Reply { token: u64, result: Result<String, String> },
     CommandFailed(String),
-    /// A volume or mute command was answered: the speaker took it, or it did
-    /// not, and `Failed` says why next. Of levels set in quick succession
-    /// only the last is sure to be sent, and so to be answered.
-    Level { path: String, body: String, taken: bool },
+    /// A volume, a mute, or music sent to a room was answered: the speaker
+    /// took it, or it did not, and `Failed` says why next. Of levels set in
+    /// quick succession only the last is sure to be sent, and so to be
+    /// answered.
+    Answered { path: String, body: String, taken: bool },
     /// The backend's account of a request that failed. For a request whose
     /// answer is wanted it comes just before that request's `Reply`.
     Failed(Failure),
