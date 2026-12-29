@@ -18,7 +18,9 @@ mod messages;
 mod pages;
 mod parity;
 mod pictures;
+mod places;
 mod reach;
+mod search;
 mod sending;
 mod side_words;
 mod this_device;
@@ -268,6 +270,7 @@ fn an_s1_system_lists_tuneins_radio_with_nothing_saved_from_it() {
     app.refresh(|_| true);
     assert!(!titles(&app).contains(&"Harbor Radio"), "an S2 system lists it only when in use");
     app.state.households[0].generation = "S1".into();
+    app.services[0]["generation"] = "S1".into();
     app.refresh(|_| true);
     assert_eq!(titles(&app), ["Queue", "Update Now", "Sonos Playlists", "Sonos Favorites", "Search All Services", "Music Library", "Radio by TuneIn", "Tidewater Music", "Line-In", "Add Music Services"]);
 }
@@ -1696,6 +1699,23 @@ mod wifi {
     }
 
     #[test]
+    fn the_wheel_stays_on_a_network_as_others_are_heard() {
+        let mut app = app();
+        app.set_wifi(Wifi { needed: true, networks: networks(), ..Default::default() });
+        open_networks(&mut app);
+        app.take_wifi_requests();
+        focus(&mut app, "Cafe Open");
+        // Strongest first: two others are now ahead of it.
+        let mut heard = networks();
+        heard.swap(1, 2);
+        heard.insert(0, Network { name: "Next Door".into(), bars: 4, security: Security::Open, saved: false });
+        app.set_wifi(Wifi { needed: true, networks: heard, ..Default::default() });
+        assert_eq!(titles(&app)[..4], ["Next Door", "Harbor House", "Old Place", "Cafe Open"]);
+        keys(&mut app, &[Input::Select]);
+        assert_eq!(app.take_wifi_requests(), [Request::Join { name: "Cafe Open".into(), password: Some(String::new()), hidden: false }]);
+    }
+
+    #[test]
     fn an_open_network_joins_at_once_a_saved_one_from_its_page_and_a_failure_is_shown() {
         let mut app = app();
         app.set_wifi(Wifi { needed: true, networks: networks(), ..Default::default() });
@@ -2576,10 +2596,12 @@ fn a_service_and_the_library_are_searched_by_category_from_the_wheel_keyboard() 
     serve(&mut app);
     assert_eq!(titles(&app), ["Stations", "Podcasts & Shows"], "Sonora's own words for the categories");
     keys(&mut app, &[Input::Select]);
-    assert!(matches!(app.top(), Screen::Entry(_)));
+    let Screen::Entry(entry) = app.top() else { panic!("the keyboard") };
+    assert_eq!((entry.title.as_str(), entry.label.as_str()), ("Harbor Radio", "Stations Search"), "under the source's own heading");
     keys(&mut app, &[Input::Select, Input::PlayPause]);
     let asked = serve(&mut app);
     assert!(matches!(&asked[0], Request::Get { path, .. } if path.contains("/search?") && path.contains("term=q&category=stations")));
+    assert_eq!(list(&app).title, "Search Harbor Radio");
     assert_eq!(titles(&app), ["Harbor FM", "Lighthouse Talk"]);
     keys(&mut app, &[Input::Select]);
     assert_eq!(titles(&app), ["Play Now", "Info & Options"], "a station found plays and nothing else");
@@ -2807,13 +2829,12 @@ fn a_music_service_is_added_with_the_code_shown_and_removed_once_asked() {
     });
     app.event(Event::Reply { token: removed.expect("the service is removed"), result: Ok("{}".into()) });
     // My Services is asked again, and the service is gone from the answer.
-    let without = sample::reply("/api/services").unwrap().replace(r#",
-                     {"id": 9, "name": "Tidewater Music", "auth": "AppLink", "account_id": "3", "nickname": "Pat", "sonora_linked": true, "on_system": true}"#, "");
-    assert_ne!(without, sample::reply("/api/services").unwrap(), "the sample changed");
+    let mut without: serde_json::Value = serde_json::from_str(&sample::reply("/api/services").unwrap()).unwrap();
+    without["households"][0]["in_use"].as_array_mut().unwrap().retain(|s| s["id"] != 9);
     for request in app.take_requests() {
         if let Request::Get { token, path } = request {
             assert_eq!(path, "/api/services");
-            app.event(Event::Reply { token, result: Ok(without.clone()) });
+            app.event(Event::Reply { token, result: Ok(without.to_string()) });
         }
     }
     assert_eq!(titles(&app), ["Done"]);
@@ -2941,10 +2962,10 @@ fn search_all_services_asks_each_and_lists_what_each_found() {
     serve(&mut app);
     serve(&mut app);
     let rows = titles(&app);
-    assert!(rows.starts_with(&["Example Radio", "Harbor FM", "Lighthouse Talk", "More from Example Radio"]), "{rows:?}");
-    focus(&mut app, "More from Example Radio");
+    assert_eq!(rows, ["Harbor Radio", "Harbor FM", "Lighthouse Talk", "More from Harbor Radio"], "one that found nothing is left out");
+    focus(&mut app, "More from Harbor Radio");
     keys(&mut app, &[Input::Select]);
-    assert_eq!(list(&app).title, "Search Example Radio");
+    assert_eq!(list(&app).title, "Search Harbor Radio");
 }
 
 #[test]
@@ -3111,7 +3132,7 @@ fn the_library_root_lists_contributing_artists_only_when_asked() {
 #[test]
 fn a_sounding_alarm_brings_up_the_clock_in_its_room_once() {
     let mut app = app();
-    let held = app.settings().room.clone();
+    let held = app.controlled().unwrap().uuid.clone();
     let mut zone: Zone = app.zones().iter().find(|z| z.is_coordinator && z.uuid != held).unwrap().clone();
     let room = zone.uuid.clone();
     app.take_host_actions();
@@ -3122,8 +3143,10 @@ fn a_sounding_alarm_brings_up_the_clock_in_its_room_once() {
     assert_eq!(app.settings().room, room, "the clock is of the room the alarm sounds in");
     assert!(app.take_host_actions().contains(&HostAction::Wake), "the screen is lit");
 
-    // Left, it does not come back while the same alarm goes on sounding.
+    // Left, it does not come back while the same alarm goes on sounding, and
+    // the room the wheel is on at Home is in hand again.
     keys(&mut app, &[Input::Back]);
+    assert_eq!(app.settings().room, held);
     app.event(Event::Zone(Box::new(zone.clone())));
     assert!(!matches!(app.top(), Screen::Clock));
     assert!(app.take_host_actions().is_empty());
@@ -3282,7 +3305,7 @@ fn two_rings_put_the_s1_rooms_inside_and_list_them_first() {
     assert_eq!(&titles(&app)[..3], ["S1", "Porch", "Garage"], "a word over each system's first room");
     // Off again, the rooms go back to the house's order.
     app.settings.split_rings = false;
-    app.rooms_reordered();
+    app.refresh(|_| false);
     assert_eq!(titles(&app)[0], "Gym + Loft");
     assert_eq!(list(&app).focused().map(|e| e.title.as_str()), Some("Study"));
 }
