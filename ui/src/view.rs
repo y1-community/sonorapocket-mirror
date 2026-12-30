@@ -3,6 +3,7 @@
 //! Drawing: the status line, Now Playing, and what lies over every screen.
 
 use crate::app::{art_path, App, Screen, Standing, PREVIEW_ART, THUMB_ART};
+use crate::battery_use;
 use crate::color::Color;
 use crate::draw::{DrawList, Rect};
 use crate::drum::{Thumb, BASELINE_SHIFT};
@@ -34,6 +35,8 @@ const STATUS_BASELINE: f32 = 18.0;
 /// The column a speaker's picture takes on its About page.
 const PLAYER_PICTURE_W: f32 = 180.0;
 const SHEET_H: f32 = 46.0;
+/// The room left and right of a message's words, at the top of the screen.
+const MESSAGE_PADS: [f32; 2] = [37.0 * 0.8, 24.0 * 0.8];
 /// With Home on the ring: the ring's middle across the screen (CR300's,
 /// at four fifths), and where the list beside it begins.
 const RING_AT: f32 = 152.0 * 0.8;
@@ -169,7 +172,7 @@ impl App {
                         if prose.is_empty() {
                             self.draw_side(list, fonts, style, screen);
                         }
-                        self.draw_under_title(list, fonts, style, &screen.kind);
+                        self.draw_under_title(list, fonts, style, screen);
                         if screen.kind == Kind::Queue {
                             self.draw_queue_from(list, fonts, style);
                         }
@@ -952,22 +955,64 @@ impl App {
         fonts.draw(list, &line, x, mid + look.size * BASELINE_SHIFT, look);
     }
 
-    /// The column at a list's left: the page's own panel, or the row on
-    /// the line, its picture large with its name and what is under it in
-    /// full (CR300's preview). A row with no picture leaves it clear.
-    fn draw_under_title(&self, list: &mut DrawList, fonts: &mut Fonts, style: &Style, kind: &Kind) {
-        let words = self.under_title(kind);
+    /// The line under a page's title, where it has one (`App::under_title`).
+    fn draw_under_title(&self, list: &mut DrawList, fonts: &mut Fonts, style: &Style, screen: &crate::list::ListScreen) {
+        let words = self.under_title(screen);
         if words.is_empty() {
             return;
         }
         let text = TextStyle { size: 12.0, weight: 400, color: style.ink.alpha(style.dim) };
         // Info & Options has its cover close below.
-        let lines = if *kind == Kind::Info { 1 } else { 2 };
+        let lines = if screen.kind == Kind::Info { 1 } else { 2 };
         for (n, line) in fonts.wrap(&words, text, SIDE_LIST_AT - 14.0, lines).iter().enumerate() {
             fonts.draw(list, line, 14.0, STATUS_H + crate::list::HEADING_H + 6.0 + n as f32 * 15.0, text);
         }
     }
 
+    /// What there is to say of a style, in a column of this width: its name,
+    /// what it shows, its ground, ink, and highlight, a line for one whose
+    /// highlight comes from the cover, and what it takes of the battery.
+    pub(crate) fn draw_about_style(&self, list: &mut DrawList, fonts: &mut Fonts, style: &Style, index: usize, (left, width): (f32, f32)) {
+        let s = &style::ALL[index % style::ALL.len()];
+        let mut y = 92.0 * 0.8 + 22.0 * 0.8;
+        let name = TextStyle { size: 22.0 * 0.8, weight: 400, color: style.ink };
+        for line in fonts.wrap(s.name, name, width, 2) {
+            fonts.draw(list, &line, left, y, name);
+            y += 22.0 * 0.8 * 1.2;
+        }
+        // What it shows, never less than two lines high, so that the colors
+        // under it stay where they are as the wheel turns.
+        y += (8.0 - 22.0) * 0.8;
+        let small = TextStyle { size: 12.5 * SIDE_TEXT, weight: 400, color: style.ink.alpha(style.dim) };
+        let step = small.size * 1.35;
+        let about = fonts.wrap_evenly(self.style_about(index), small, width, 4);
+        for (n, line) in about.iter().enumerate() {
+            fonts.draw(list, line, left, y + 14.3 + n as f32 * step, small);
+        }
+        y += about.len().max(2) as f32 * step + 10.0 * 0.8;
+        let d = 30.0 * 0.8;
+        for (n, color) in [s.ground_bottom, s.ink, s.accent].into_iter().enumerate() {
+            let x = left + n as f32 * (d + 9.0 * 0.8);
+            list.fill(Rect::new(x - 1.0, y - 1.0, d + 2.0, d + 2.0), d / 2.0 + 1.0, style.ink.alpha(0.3));
+            list.fill(Rect::new(x, y, d, d), d / 2.0, color);
+        }
+        y += d;
+        if s.accent_from_cover {
+            y += 16.0 * 0.8 + 10.0;
+            for line in fonts.wrap(self.t(Key::StyleCover), small, width, 4) {
+                fonts.draw(list, &line, left, y, small);
+                y += small.size * 1.32;
+            }
+            y -= small.size;
+        }
+        if let Some(level) = battery_use::level(self.device(), s, self.settings().frame_rate) {
+            battery_use::draw(list, fonts, style, |key| self.t(key), level, (left, y));
+        }
+    }
+
+    /// The column at a list's left: the page's own panel, or the row on
+    /// the line, its picture large with its name and what is under it in
+    /// full (CR300's preview). A row with no picture leaves it clear.
     fn draw_side(&self, list: &mut DrawList, fonts: &mut Fonts, style: &Style, screen: &crate::list::ListScreen) {
         let (left, width) = (21.0, SIDE_LIST_AT - 21.0 - 12.0);
         let dim = TextStyle { size: 14.5 * SIDE_TEXT, weight: 400, color: style.ink.alpha(style.dim) };
@@ -1029,31 +1074,9 @@ impl App {
                 }
                 return;
             }
-            // A style: its name, its ground, ink and highlight, and a line
-            // for one whose highlight comes from the cover.
             Kind::StyleGroup(_) => {
-                let Some(index) = screen.focused().and_then(|e| e.chip) else { return };
-                let s = &style::ALL[index % style::ALL.len()];
-                let mut y = 92.0 * 0.8 + 22.0 * 0.8;
-                let name = TextStyle { size: 22.0 * 0.8, weight: 400, color: style.ink };
-                for line in fonts.wrap(s.name, name, width, 2) {
-                    fonts.draw(list, &line, left, y, name);
-                    y += 22.0 * 0.8 * 1.2;
-                }
-                y += 16.0 * 0.8 - 6.0;
-                let d = 30.0 * 0.8;
-                for (n, color) in [s.ground_bottom, s.ink, s.accent].into_iter().enumerate() {
-                    let x = left + n as f32 * (d + 9.0 * 0.8);
-                    list.fill(Rect::new(x - 1.0, y - 1.0, d + 2.0, d + 2.0), d / 2.0 + 1.0, style.ink.alpha(0.3));
-                    list.fill(Rect::new(x, y, d, d), d / 2.0, color);
-                }
-                if s.accent_from_cover {
-                    let mut y = y + d + 16.0 * 0.8 + 10.0;
-                    let note = TextStyle { size: 12.5 * SIDE_TEXT, ..dim };
-                    for line in fonts.wrap(self.t(Key::StyleCover), note, width, 4) {
-                        fonts.draw(list, &line, left, y, note);
-                        y += 12.5 * SIDE_TEXT * 1.32;
-                    }
+                if let Some(index) = screen.focused().and_then(|e| e.chip) {
+                    self.draw_about_style(list, fonts, style, index, (left, width));
                 }
                 return;
             }
@@ -1191,7 +1214,7 @@ impl App {
                 // The lyrics page's column stands higher, under a heading
                 // with no lines of its own.
                 let top = if screen.kind == Kind::Lyrics { lyrics_cover().y } else { 128.0 * 0.8 - 26.0 };
-                let art = if screen.kind == Kind::Info { self.info_art() } else { self.cover() };
+                let art = if screen.kind == Kind::Info { self.info_art(screen) } else { self.cover() };
                 // Opening from Now Playing's menu, the cover comes from
                 // its place there.
                 let at = match (screen.kind == Kind::Lyrics, self.cover_fly) {
@@ -1208,7 +1231,7 @@ impl App {
                     y = self.draw_lyrics_rows(list, fonts, style, left, top + side + 8.0, width) + 2.0 + 12.5 * SIDE_TEXT;
                 }
                 let lines: Vec<(String, String)> = if screen.kind == Kind::Info {
-                    self.info_leaders()
+                    self.info_leaders(screen)
                 } else {
                     // The song and what follows it have rows of their own
                     // (`draw_lyrics_rows`).
@@ -1471,7 +1494,7 @@ impl App {
     /// message shown, with a line of light that drains as its time runs
     /// out, and the one it replaced going.
     fn draw_ticker(&self, list: &mut DrawList, fonts: &mut Fonts, style: &Style) {
-        let x = (screen_w() * 330.0 / 800.0).round();
+        let x = message_left();
         let mut y = STATUS_H + 1.0;
         if !self.online && self.have_state {
             y = self.ticker_line(list, fonts, style, "", self.t(Key::Reconnecting), x, y, Color::rgb(0xffb347), None, 1.0, 0.0);
@@ -1493,10 +1516,10 @@ impl App {
     /// Returns where the next goes.
     #[allow(clippy::too_many_arguments)]
     fn ticker_line(&self, list: &mut DrawList, fonts: &mut Fonts, style: &Style, title: &str, words: &str, x: f32, y: f32, light: Color, drain: Option<f32>, k: f32, dy: f32) -> f32 {
-        let (pad_l, pad_r, pad_t, pad_b) = (37.0 * 0.8, 24.0 * 0.8, 10.0 * 0.8, 22.0 * 0.8);
+        let ([pad_l, pad_r], pad_t, pad_b) = (MESSAGE_PADS, 10.0 * 0.8, 22.0 * 0.8);
         let w = screen_w() - x;
         let text = TextStyle { size: 15.0 * 0.8, weight: 400, color: style.ink };
-        let lines = fonts.wrap(words, text, w - pad_l - pad_r, 3);
+        let lines = message_lines(fonts, words, text);
         let line_h = text.size * 1.3;
         // A notice's title, in small capitals of the screen's color.
         let head = TextStyle { size: 11.0 * 0.8, weight: 600, color: light };
@@ -1504,9 +1527,11 @@ impl App {
         let h = pad_t + head_h + line_h * lines.len().max(1) as f32 + pad_b;
         let from = list.cmds.len();
         let top = y + dy;
-        // The ground, solid most of the way down and fading out at the foot.
-        list.fill(Rect::new(x, top, w, (h * 0.74).round()), 0.0, style.ground_top);
-        list.gradient(Rect::new(x, top + (h * 0.74).round(), w, h - (h * 0.74).round()), style.ground_top, style.ground_top.alpha(0.0));
+        // The ground, solid down to the last line and fading out at the foot,
+        // over no more than it does under a title and three lines.
+        let solid = (h - (h * 0.26).min(22.3)).round();
+        list.fill(Rect::new(x, top, w, solid), 0.0, style.ground_top);
+        list.gradient(Rect::new(x, top + solid, w, h - solid), style.ground_top, style.ground_top.alpha(0.0));
         if !title.is_empty() {
             let caps = title.to_uppercase();
             let caps = fonts.fit(&caps, head, w - pad_l - pad_r).into_owned();
@@ -1527,6 +1552,18 @@ impl App {
         list.shift_fade(from, list.cmds.len(), 0.0, k);
         y + h
     }
+}
+
+/// Where the messages at the top begin.
+fn message_left() -> f32 {
+    (screen_w() * 330.0 / 800.0).round()
+}
+
+/// A message's words in the lines it is shown in. CR300 stops at three, each
+/// a third longer than these. A notice stays until it has been read, so there
+/// is room here for the longest there is.
+pub(crate) fn message_lines(fonts: &mut Fonts, words: &str, text: TextStyle) -> Vec<String> {
+    fonts.wrap(words, text, screen_w() - message_left() - MESSAGE_PADS[0] - MESSAGE_PADS[1], 8)
 }
 
 /// Home's rings as the Separate Rings setting leaves them, still, in a

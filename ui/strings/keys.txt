@@ -23,7 +23,7 @@ ZpStarting = desk.now.zp.starting
 NoSpeakers = splash.empty.title
 NotConnected = splash.notConnected
 NoMusic = common.noMusicSelected
-QueueEmpty = common.queueIsEmpty
+QueueEmpty = desk.queue.empty
 Loading = desk.browse.loading
 Empty = desk.browse.empty
 
@@ -206,6 +206,7 @@ AddAlbumFavorite = desk.info.addAlbumFavorite
 AddBookFavorite = desk.info.addBookFavorite
 AddEpisodeFavorite = desk.info.addEpisodeFavorite
 AddSongFavorite = desk.info.addSongFavorite
+AddFavorite = desk.actions.addFavorite
 AddedFavorite = desk.info.addedFavorite
 RemovedFavorite = desk.info.removedFavorite
 ActionDone = desk.info.actionDone
@@ -222,6 +223,7 @@ StartRadio = desk.info.startRadio
 AddSongPlaylist = desk.info.addToSonosPlaylist
 AddAlbumPlaylist = desk.info.addAlbumPlaylist
 AddEpisodePlaylist = desk.info.addEpisodePlaylist
+AddPlaylist = desk.favorites.addToSonosPlaylist
 AddedToPlaylist = desk.playlists.added
 AddedToPlaylistMany = desk.playlists.addedMany
 NewPlaylist = desk.playlists.new
@@ -744,6 +746,12 @@ FrameRateWords = pocket.frameRate
 SayFrameRateWords = pocket.sayFrameRate
 BatteryPercentWords = pocket.batteryPercent
 SayBatteryPercentWords = pocket.sayBatteryPercent
+# How much of the battery a style uses (with LevelLow, LevelMedium, and
+# LevelHigh between the last two).
+BatteryUse = pocket.batteryUse
+BatteryLowest = pocket.batteryUseLowest
+BatteryVeryLow = pocket.batteryUseVeryLow
+BatteryVeryHigh = pocket.batteryUseVeryHigh
 LookingWords = pocket.looking
 AppUpdateWords = pocket.appUpdate
 UpdateUnreachedWords = pocket.updateUnreached

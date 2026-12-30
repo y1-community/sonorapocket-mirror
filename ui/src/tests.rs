@@ -14,6 +14,8 @@ use crate::sample;
 use crate::text::Fonts;
 use crate::strings::Key;
 
+mod battery_use;
+mod info;
 mod messages;
 mod pages;
 mod parity;
@@ -2380,7 +2382,13 @@ fn a_pictures_frames_are_whole_drawings_apart() {
         assert_eq!(apart(0.01, 0.046), [3, 6, 12]);
         // One that moves slowly, no more often than it needs.
         assert_eq!(apart(0.125, 0.03)[0], (0.125 * screen + 0.1) as i32);
-        assert!(apart(1.0, 0.0).iter().all(|&n| (60..=65).contains(&n)));
+        assert!(apart(1.0, 0.0).iter().all(|&n| (60..=68).contains(&n)));
+        // And none more often at a lower rate.
+        assert_eq!((apart(0.05, 0.0), apart(0.0833, 0.03)), ([3, 4, 4], [5, 6, 8]));
+        for picture in crate::style::ALL.iter().filter_map(|style| Some(style.motion?.picture)) {
+            let [sixty, thirty, fifteen] = apart(sonora_motion::paces::of(picture), sonora_motion::paces::least(picture));
+            assert!(sixty <= thirty && thirty <= fifteen, "{picture}: {sixty}, {thirty}, {fifteen}");
+        }
     }
     // The sooner the better, but for one who saves the battery.
     assert_eq!(crate::app::motion_gap(None, 0.03, 60, 1.0 / 60.0), None);
@@ -3143,10 +3151,13 @@ fn a_sounding_alarm_brings_up_the_clock_in_its_room_once() {
     assert_eq!(app.settings().room, room, "the clock is of the room the alarm sounds in");
     assert!(app.take_host_actions().contains(&HostAction::Wake), "the screen is lit");
 
-    // Left, it does not come back while the same alarm goes on sounding, and
-    // the room the wheel is on at Home is in hand again.
+    // Left, it does not come back while the same alarm goes on sounding. The
+    // room it sounds in stays in hand, and Home's wheel is on that one.
     keys(&mut app, &[Input::Back]);
-    assert_eq!(app.settings().room, held);
+    assert!(app.settings().room == room && room != held);
+    assert!(list(&app).focused().is_some_and(|e| e.action == Action::Room(room.clone())), "Home's wheel went along");
+    app.tick(1.0);
+    assert!(app.settings().room == room, "and hands no other room over");
     app.event(Event::Zone(Box::new(zone.clone())));
     assert!(!matches!(app.top(), Screen::Clock));
     assert!(app.take_host_actions().is_empty());

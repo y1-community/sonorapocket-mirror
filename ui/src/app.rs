@@ -334,14 +334,16 @@ fn drawing(frame_rate: u8, refresh: f32) -> f32 {
 
 /// How far apart frames of the picture are to be, in seconds: as many drawings
 /// of the screen as fit in what the picture can wait, but at least so many as
-/// `least` is refreshes. So at half the frame rate they come half as often.
-/// None while the sooner they come the better, which at the lower rates, there
-/// to save the battery, they never do.
+/// `least` is. A lower frame rate is there to save the battery: at half the
+/// rate, a picture whose frames could come no sooner has half as many, and no
+/// picture has more of them than at the highest. Nothing is said where the
+/// sooner they come the better, which at the lower rates is never so.
 pub(crate) fn motion_gap(wait: Option<f32>, least: f32, frame_rate: u8, refresh: f32) -> Option<f32> {
     let wait = if frame_rate >= 60 { wait? } else { wait.unwrap_or(0.0) };
-    let drawing = drawing(frame_rate, refresh);
-    let fewest = (least / refresh - REFRESH_SLACK).ceil().max(1.0);
-    Some((wait / drawing + REFRESH_SLACK).floor().max(fewest) * drawing)
+    let (quickest, drawing) = (drawing(60, refresh), drawing(frame_rate, refresh));
+    let fewest = (least / quickest - REFRESH_SLACK).ceil().max(1.0);
+    let apart = (wait / quickest + REFRESH_SLACK).floor().max(fewest) * quickest;
+    Some((apart / drawing - REFRESH_SLACK).ceil().max(fewest) * drawing)
 }
 
 impl Default for MotionRun {
@@ -650,6 +652,8 @@ struct Ratings {
     provider: Provider,
     /// Seconds since they were read.
     age: f32,
+    /// They could not be read.
+    failed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -686,27 +690,46 @@ enum LinkStep {
 }
 
 /// What an Info & Options read was for.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum InfoPart {
     Favorites,
     Radio,
     Extended,
     Meta,
     ItemMetadata,
-    StartRadio,
+    /// The station a service starts from a song, to be played in `room`.
+    StartRadio { room: String, title: String, kind: String },
     Text,
     /// Whether the service keeps the account's own playlists.
     UserPlaylists,
 }
 
-/// A song just chosen in the queue, shown at once: the room, its place in
-/// the queue, the room's own transport under it, and how long it has
-/// shown.
+/// What Info & Options puts in a Sonos playlist: the room it is read
+/// through, its address and metadata, its name, and where a speaker finds
+/// what the metadata doesn't say.
+#[derive(Clone, Default)]
+struct ForPlaylist {
+    zone: String,
+    uri: String,
+    metadata: String,
+    title: String,
+    source: &'static str,
+}
+
+/// A song just chosen in the queue, or on this device the one Next or
+/// Previous goes to, shown at once: the room, its place in the queue, the
+/// room's own transport under it, and how long it has shown.
 struct Picked {
     uuid: String,
     number: u32,
     item: Item,
+    /// The service its row names, or 0; that service's name, if known; and
+    /// the system named with it, as a transport has it.
+    service: (i64, String, String),
     real: Transport,
+    /// This device as it is shown meanwhile. Its own transport is written by
+    /// the app and stays as it is.
+    over: Option<Box<Zone>>,
     age: f32,
 }
 
@@ -717,13 +740,14 @@ const PICKED_WAIT: f32 = 4.0;
 /// What to say once a change is done, from the backend's answer: the
 /// words when it was made, and when it was there already, with `{title}`
 /// the name the answer gives or else this one. `failed` is said where the
-/// answer has `ok` false; `info` reads Info & Options' lists again.
+/// answer has `ok` false; `info` is the page of Info & Options whose lists
+/// are read again.
 struct Said {
     done: String,
     exists: Option<String>,
     title: String,
     failed: Option<String>,
-    info: bool,
+    info: Option<u64>,
 }
 
 enum Fetch {
@@ -849,10 +873,9 @@ pub struct App {
     /// key is one held down repeating, which clicked when it went down.
     key_click: bool,
     key_repeat: bool,
-    /// Info & Options being shown, the reads it waits on, and the prose of
-    /// a service's text page.
-    info: Option<Info>,
-    info_tokens: HashMap<u64, InfoPart>,
+    /// The reads the pages of Info & Options wait on, by which page, and the
+    /// prose of a service's text page.
+    info_tokens: HashMap<u64, (u64, InfoPart)>,
     info_text: Option<String>,
     said_tokens: HashMap<u64, Said>,
     /// What a service's page says when Sonora has no login for it, by the
@@ -870,7 +893,7 @@ pub struct App {
     picked: Option<Picked>,
     /// A new Sonos playlist asked for, by its name, for the Info item to go
     /// into once the speakers have made it.
-    new_playlist: Option<(u64, String)>,
+    new_playlist: Option<(u64, String, ForPlaylist)>,
     /// The scenes as last read (the backend's whole answer), and the
     /// reports awaited: the scene's name, and whether it was an End.
     scenes: serde_json::Value,
@@ -1321,7 +1344,6 @@ impl App {
             failures: HashMap::new(),
             key_click: false,
             key_repeat: false,
-            info: None,
             info_tokens: HashMap::new(),
             info_text: None,
             said_tokens: HashMap::new(),
@@ -1984,17 +2006,24 @@ impl App {
     }
 
     /// Look up the words of the song in hand, unless they are known or
-    /// being looked up, or the owner has not agreed to it.
-    fn want_lyrics(&mut self) {
-        let Some(song) = self.lyrics_song() else { return };
+    /// being looked up, or the owner has not agreed to it. Returns whether
+    /// they are looked up now.
+    fn want_lyrics(&mut self) -> bool {
+        // A song on its way may not have its own length yet, and the words
+        // are looked up by that as well.
+        if !self.settings.lyrics_agreed || self.on_its_way() {
+            return false;
+        }
+        let Some(song) = self.lyrics_song() else { return false };
         let key = song.key();
-        if !self.settings.lyrics_agreed || self.lyrics.as_ref().is_some_and(|(k, _)| *k == key) || self.lyrics_token.as_ref().is_some_and(|(_, k)| *k == key) {
-            return;
+        if self.lyrics.as_ref().is_some_and(|(k, _)| *k == key) || self.lyrics_token.as_ref().is_some_and(|(_, k)| *k == key) {
+            return false;
         }
         let token = self.next_id;
         self.next_id += 1;
         self.lyrics_token = Some((token, key));
         self.requests.push(Request::Lyrics { token, song });
+        true
     }
 
     /// The lines of timed words, with a line of music before the singing
@@ -2154,7 +2183,7 @@ impl App {
             return list.message.clone();
         }
         match &list.kind {
-            Kind::Info => return self.info_prose(),
+            Kind::Info => return self.info_prose(list),
             Kind::SceneEdit => return self.scene_side(),
             // Nothing to choose: CR300 says so.
             Kind::SceneMusic(_) if !list.loading && list.entries.is_empty() => return self.t(Key::SceneNoMusic).to_owned(),
@@ -2543,9 +2572,10 @@ impl App {
         }
     }
 
-    /// Read what the service says of the song that plays, for its rating
-    /// buttons, while Now Playing shows: once a song, then every ten
-    /// seconds while it plays, as a button may have been pressed elsewhere.
+    /// Read what the service says of the song that plays, while Now Playing
+    /// shows: once a song, and one with rating buttons every ten seconds
+    /// while it plays, as one may have been pressed elsewhere (CR300's
+    /// useProviderMetadata). On a screen left alone that waits.
     fn want_ratings(&mut self) {
         if !self.shows_now() || self.ratings_token.is_some() || !self.have_state {
             return;
@@ -2558,11 +2588,18 @@ impl App {
         } else {
             None
         };
+        // What is asked is about the song the room is on.
+        if self.on_its_way() {
+            return;
+        }
         let Some(zone) = self.controlled() else { return };
         let t = &zone.transport;
         let Some(sid) = t.service_id.filter(|_| !t.track_uri.is_empty()) else { return };
         let key = Self::ratings_key(zone);
-        let fresh = self.ratings.as_ref().is_some_and(|r| r.key == key && (r.age < RATINGS_EVERY || !t.is_playing));
+        let fresh = self.ratings.as_ref().is_some_and(|r| {
+            let again = t.is_playing && !self.dimmed && (r.failed || !r.buttons.is_empty());
+            r.key == key && (r.age < RATINGS_EVERY || !again)
+        });
         if fresh {
             return;
         }
@@ -2679,19 +2716,42 @@ impl App {
             self.picked = None;
             return;
         }
+        if picked.over.is_some() {
+            if !self.local.as_ref().is_some_and(|local| local.goes_on_to()) {
+                self.picked = None;
+                return self.refresh(|_| false);
+            }
+            let mut over = zone.clone();
+            show_picked(&mut over.transport, picked);
+            local_room::on_the_way(&mut over.transport);
+            picked.over = Some(Box::new(over));
+            return;
+        }
         picked.real = zone.transport.clone();
-        show_picked(&mut zone.transport, picked.number, &picked.item);
+        show_picked(&mut zone.transport, picked);
     }
 
-    /// The room's own word again, once a chosen song has shown long enough.
+    /// Song `number` of the queue of the room `uuid`, just chosen.
+    fn pick_song(&self, uuid: String, number: u32, item: Item, system: String) -> Picked {
+        let sid = item.service_id.filter(|sid| *sid > 0).unwrap_or_else(|| crate::info::sid_of(&item.uri));
+        let name = if sid > 0 { self.service_name(sid) } else { String::new() };
+        Picked { uuid, number, item, service: (sid, name, system), real: Transport::default(), over: None, age: 0.0 }
+    }
+
+    /// The room's own word again, once a chosen song has shown long enough,
+    /// or on this device once it is no longer on its way.
     fn tick_picked(&mut self, dt: f32) -> bool {
         let Some(picked) = &mut self.picked else { return false };
         picked.age += dt;
-        if picked.age < PICKED_WAIT {
+        let shows = match &self.local {
+            Some(local) if picked.over.is_some() => local.goes_on_to(),
+            _ => picked.age < PICKED_WAIT,
+        };
+        if shows {
             return false;
         }
         let Some(picked) = self.picked.take() else { return false };
-        if let Some(zone) = self.state.zones.iter_mut().find(|z| z.uuid == picked.uuid) {
+        if let Some(zone) = self.state.zones.iter_mut().find(|z| z.uuid == picked.uuid && picked.over.is_none()) {
             zone.transport = picked.real;
         }
         self.sync_position();
@@ -3097,6 +3157,11 @@ impl App {
         strings::text(self.locale(), key)
     }
 
+    /// What the style at this place in `style::ALL` shows, in a few words.
+    pub(crate) fn style_about(&self, index: usize) -> &'static str {
+        strings::STYLES[self.locale()][index % style::ALL.len()]
+    }
+
     /// The time of day, for the status line.
     pub fn set_time(&mut self, hour: u32, minute: u32) {
         let clock = if self.locale() == 0 {
@@ -3478,7 +3543,18 @@ impl App {
 
     /// The coordinator of the group being controlled.
     pub(crate) fn controlled(&self) -> Option<&Zone> {
-        self.coordinator_of(&self.room)
+        self.shown_ahead(&self.room).or_else(|| self.coordinator_of(&self.room))
+    }
+
+    /// The room in hand is not on the song shown yet, which was only just
+    /// chosen.
+    fn on_its_way(&self) -> bool {
+        self.picked.as_ref().is_some_and(|picked| self.controlled().is_some_and(|zone| zone.uuid == picked.uuid))
+    }
+
+    /// This device, if `uuid` is its own and a song on its way is shown there.
+    fn shown_ahead(&self, uuid: &str) -> Option<&Zone> {
+        self.picked.as_ref()?.over.as_deref().filter(|zone| zone.uuid == uuid)
     }
 
     /// What a group is called: every room in it by name, its leader first
@@ -3532,7 +3608,8 @@ impl App {
         list.account = account;
         if list.kind.fetched() {
             list.loading = true;
-            self.fetch(&mut list, 0);
+            let start = if list.kind == Kind::Queue { self.queue_opens_at() } else { 0 };
+            self.fetch(&mut list, start);
         } else {
             list.entries = self.static_entries(&list);
             // With nothing to show, Now Playing's menu opens on Music (the
@@ -3559,7 +3636,7 @@ impl App {
                 let mut rows = Vec::new();
                 let mut last_gen = String::new();
                 for g in &groups {
-                    let Some(lead) = self.zone(&g.coordinator) else { continue };
+                    let Some(lead) = self.shown_ahead(&g.coordinator).or_else(|| self.zone(&g.coordinator)) else { continue };
                     // Two rings: a small word over the first room of each
                     // system says which it is.
                     if split && lead.uuid != LOCAL_UUID {
@@ -3705,7 +3782,7 @@ impl App {
                 }
                 rows
             }
-            Kind::Info => self.info_entries(),
+            Kind::Info => self.info_entries(list),
             Kind::RoomList(group) => {
                 let lead = self.controlled().map(|z| z.group_members.clone()).unwrap_or_default();
                 let mut rooms: Vec<&Zone> = self.state.zones.iter().filter(|z| z.uuid != LOCAL_UUID && (!*group || lead.contains(&z.uuid))).collect();
@@ -4506,12 +4583,27 @@ impl App {
         self.reply(list_token, Ok(serde_json::json!({ "alarms": rooms }).to_string()));
     }
 
+    /// Where the reading of a room's queue begins: at its top, or about the
+    /// song playing where the first page would not have that one and those
+    /// after it (CR300 reads as far as eight past it).
+    fn queue_opens_at(&self) -> usize {
+        let playing = self.controlled().filter(|z| z.transport.on_queue()).map_or(0, |z| z.transport.track_number as usize);
+        if playing + 8 > PAGE { playing - PAGE / 2 } else { 0 }
+    }
+
     /// Ask for a page of a fetched list.
     fn fetch(&mut self, list: &mut ListScreen, start: usize) {
         list.reading = start;
+        // The list of the player's own room is held here, all of it.
         if list.kind == Kind::Queue && self.is_local() {
-            let rows = self.local_queue_rows();
-            list.fetching = false;
+            let mut rows = self.local_queue_rows();
+            list.message.clear();
+            if rows.is_empty() {
+                list.message = self.queue_empty();
+            } else {
+                rows.extend(self.queue_tail_rows());
+            }
+            (list.loading, list.fetching) = (false, false);
             list.set_entries(rows);
             return;
         }
@@ -4557,7 +4649,7 @@ impl App {
             Kind::Alarms => (format!("/api/alarms?zone={zone}"), Fetch::Alarms),
             Kind::PlaylistPick => (format!("/api/playlists?zone={zone}"), Fetch::Whole),
             Kind::ServicePlaylists(sid) => {
-                let of = search::as_account(self.info.as_ref().map_or("", |i| &i.account));
+                let of = search::as_account(self.info().map_or("", |i| &i.account));
                 (format!("/api/services/{sid}/user-playlists?zone={zone}{of}"), Fetch::Whole)
             }
             Kind::PickCity(item) => (format!("/api/services/254/browse?zone={zone}&item={}&index={start}&count={PAGE}", encode(item)), Fetch::Page),
@@ -4675,8 +4767,8 @@ impl App {
         if self.doom_token == Some(token) {
             return self.doom_reply(result);
         }
-        if let Some(part) = self.info_tokens.remove(&token) {
-            return self.info_reply(part, result);
+        if let Some((page, part)) = self.info_tokens.remove(&token) {
+            return self.info_reply(page, part, result);
         }
         if let Some(said) = self.said_tokens.remove(&token) {
             return self.said_reply(said, result);
@@ -4684,11 +4776,11 @@ impl App {
         if let Some((page, place)) = self.city_peeks.remove(&token) {
             return self.city_peeked(page, &place, result);
         }
-        if self.new_playlist.as_ref().is_some_and(|(t, _)| *t == token) {
-            let (_, title) = self.new_playlist.take().unwrap_or_default();
+        if self.new_playlist.as_ref().is_some_and(|(t, ..)| *t == token) {
+            let (_, title, what) = self.new_playlist.take().unwrap_or_default();
             let id = result.as_ref().ok().and_then(|b| serde_json::from_str::<serde_json::Value>(b).ok()).and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_owned)).unwrap_or_default();
             match result {
-                Ok(_) if !id.is_empty() => self.add_to_playlist(&id, &title),
+                Ok(_) if !id.is_empty() => self.add_to_playlist(&id, &title, what),
                 Ok(_) => self.show_toast(self.t(Key::ActionFailed).to_owned()),
                 Err(e) => self.show_toast(if e.is_empty() { self.t(Key::ActionFailed).to_owned() } else { e }),
             }
@@ -4728,7 +4820,7 @@ impl App {
                 if let Some(r) = self.ratings.as_mut().filter(|r| r.key == key) {
                     r.age = RATINGS_EVERY - 3.0;
                 } else {
-                    self.ratings = Some(Ratings { key, sid, age: RATINGS_EVERY - 3.0, ..Default::default() });
+                    self.ratings = Some(Ratings { key, sid, age: RATINGS_EVERY - 3.0, failed: true, ..Default::default() });
                 }
                 return;
             };
@@ -4744,7 +4836,7 @@ impl App {
                     inert: b.get("inert").and_then(|v| v.as_bool()).unwrap_or(false),
                 })
                 .collect();
-            self.ratings = Some(Ratings { key, sid, item: text(&value, "item_id"), buttons, provider: Provider::from_json(&value), age: 0.0 });
+            self.ratings = Some(Ratings { key, sid, item: text(&value, "item_id"), buttons, provider: Provider::from_json(&value), age: 0.0, failed: false });
             self.want_art();
             self.refresh(|_| false);
             self.dirty = true;
@@ -5100,8 +5192,8 @@ impl App {
                     // Where it goes in the list: at its end, or among rows
                     // that wait to be read.
                     let start = page.start.max(page.index);
-                    append = start > 0 && start + shift >= had;
-                    splice = (start > 0 && !append).then_some(start + shift);
+                    append = start > 0 && had > 0 && start + shift >= had;
+                    splice = (start > 0 && !append && page.total > 0).then_some(start + shift);
                     let base = if append || splice.is_some() { start } else { 0 };
                     let count = page.items.len();
                     read = count;
@@ -5262,7 +5354,7 @@ impl App {
         }
         if entries.is_empty() && message.is_empty() && !append {
             message = match &kind {
-                Kind::Queue => self.t(Key::QueueEmpty).to_owned(),
+                Kind::Queue => self.queue_empty(),
                 Kind::SearchResults { sid, category, .. } => strings::fill(self.t(Key::NoResults), &[("category", &self.searched(*sid, category))]),
                 _ => self.t(Key::Empty).to_owned(),
             };
@@ -5283,6 +5375,10 @@ impl App {
         list.next = next;
         let before = std::mem::replace(&mut list.total, total);
         if let Some(start) = splice {
+            if list.entries.is_empty() {
+                list.entries.resize_with(list.total + list.heads, Entry::hole);
+                list.drum.clamp(list.entries.len());
+            }
             list.entries.iter_mut().skip(start).take(PAGE).for_each(|e| e.old = false);
             for (i, entry) in entries.into_iter().enumerate() {
                 match list.entries.get_mut(start + i) {
@@ -5318,7 +5414,7 @@ impl App {
         // Gone to a letter not read yet, or among rows to be read again: read
         // on from where the wheel is, as long as there is something there.
         if let Some(Screen::List(list)) = self.stack.get(at) {
-            if read > 0 && list.focused().is_some_and(|e| e.hole || e.old) {
+            if (read > 0 || had == 0) && list.focused().is_some_and(|e| e.hole || e.old) {
                 if let Some(start) = list.want_page(PAGE, PAGE_AHEAD) {
                     let Screen::List(mut list) = std::mem::replace(&mut self.stack[at], Screen::Now) else { unreachable!() };
                     self.fetch(&mut list, start);
@@ -5357,21 +5453,31 @@ impl App {
         Some(row)
     }
 
+    fn queue_empty(&self) -> String {
+        format!("{}.", self.t(Key::QueueEmpty))
+    }
+
     /// The rows after the last song of the queue: Edit (Done while
     /// editing), then Save Queue and Clear Queue.
-    fn queue_tail(&mut self) {
+    fn queue_tail_rows(&self) -> Vec<Entry> {
         let t = |k| self.t(k).to_owned();
         let mut rows = vec![Entry::head(""), Entry::new(t(if self.queue_edit { Key::Done } else { Key::EditQueue }), Action::QueueEdit).lead(if self.queue_edit { "Check" } else { "Edit" })];
         if !self.queue_edit {
             rows.push(Entry::new(t(Key::SaveQueue), Action::SaveQueue).lead("Playlist"));
             rows.push(Entry::opens(t(Key::ClearQueue), Kind::ConfirmClear).lead("Close"));
         }
+        rows
+    }
+
+    /// Put them at the end of the queue, once it has been read that far.
+    fn queue_tail(&mut self) {
+        let rows = self.queue_tail_rows();
         for screen in &mut self.stack {
             let Screen::List(list) = screen else { continue };
             if list.kind != Kind::Queue {
                 continue;
             }
-            list.entries.retain(|e| matches!(e.action, Action::Jump(_)));
+            list.entries.retain(|e| e.hole || matches!(e.action, Action::Jump(_)));
             if list.next.is_none() && !list.entries.is_empty() {
                 list.entries.extend(rows.iter().cloned());
             }
@@ -6630,8 +6736,8 @@ impl App {
 
     /// The lines Info & Options shows at its left: each one's name and
     /// value.
-    pub(crate) fn info_leaders(&self) -> Vec<(String, String)> {
-        let Some(info) = &self.info else { return Vec::new() };
+    pub(crate) fn info_leaders(&self, list: &ListScreen) -> Vec<(String, String)> {
+        let Some(info) = &list.info else { return Vec::new() };
         info.lines()
             .into_iter()
             .map(|(line, value)| {
@@ -7186,7 +7292,7 @@ impl App {
         let room = self.browse_room();
         let system = self.system_of(&room).unwrap_or("");
         let under = self.stack.iter().rev().find_map(|s| match s {
-            Screen::List(l) if l.kind == Kind::Info => self.info.as_ref().filter(|i| i.sid == sid).map(|i| i.account.as_str()),
+            Screen::List(l) if l.kind == Kind::Info => l.info.as_deref().filter(|i| i.sid == sid).map(|i| i.account.as_str()),
             Screen::List(l) if l.kind.service() == Some(sid) => Some(l.account.as_str()),
             _ => None,
         });
@@ -7703,7 +7809,7 @@ impl App {
             asks.push((InfoPart::Extended, format!("/api/services/{}/extended?item={}&zone={z}{of}", info.sid, encode(&info.provider_id))));
             asks.push((InfoPart::Meta, format!("/api/services/{}/item?item={}&zone={z}{of}", info.sid, encode(&info.provider_id))));
         }
-        let probe = (!info.station && info.sid != 0 && !info.provider_id.is_empty()).then(|| format!("/api/services/{}/user-playlists?zone={z}{of}&probe=true", info.sid));
+        let probe = (!info.station && !info.folder() && info.sid != 0 && !info.provider_id.is_empty()).then(|| format!("/api/services/{}/user-playlists?zone={z}{of}&probe=true", info.sid));
         if item.is_none() {
             if self.is_local() {
                 if let Some(path) = self.local_rating_path() {
@@ -7713,44 +7819,66 @@ impl App {
                 asks.push((InfoPart::ItemMetadata, format!("/api/zones/{z}/item-metadata")));
             }
         }
-        let mut info = info;
         info.waiting = asks.len();
-        self.info = Some(info);
+        let title = self.t(Key::InfoOptions).to_owned();
+        self.push(Kind::Info, title, None);
+        let Some(Screen::List(l)) = self.stack.last_mut() else { return };
+        let page = l.id;
+        l.loading = true;
+        l.info = Some(Box::new(info));
         for (part, path) in asks {
-            self.info_get(part, path);
+            self.info_get(page, part, path);
         }
         // The page does not wait on this one: the row comes when it does.
         if let Some(path) = probe {
-            self.info_get(InfoPart::UserPlaylists, path);
-        }
-        let title = self.t(Key::InfoOptions).to_owned();
-        self.push(Kind::Info, title, None);
-        if let Some(Screen::List(l)) = self.stack.last_mut() {
-            l.loading = true;
+            self.info_get(page, InfoPart::UserPlaylists, path);
         }
     }
 
-    fn info_get(&mut self, part: InfoPart, path: String) {
+    /// The page of Info & Options in front, or the one that the page in
+    /// front was opened from. An item's album and artist have pages of their
+    /// own, over the item's.
+    fn info_list(&self) -> Option<&ListScreen> {
+        self.stack.iter().rev().find_map(|s| match s {
+            Screen::List(l) if l.info.is_some() => Some(l),
+            _ => None,
+        })
+    }
+
+    /// What that page is about.
+    fn info(&self) -> Option<&Info> {
+        self.info_list()?.info.as_deref()
+    }
+
+    /// What this page is about, for as long as it is there.
+    fn info_on(&mut self, page: u64) -> Option<&mut Info> {
+        self.stack.iter_mut().find_map(|s| match s {
+            Screen::List(l) if l.id == page => l.info.as_deref_mut(),
+            _ => None,
+        })
+    }
+
+    fn info_get(&mut self, page: u64, part: InfoPart, path: String) {
         let token = self.next_id;
         self.next_id += 1;
-        self.info_tokens.insert(token, part);
+        self.info_tokens.insert(token, (page, part));
         self.requests.push(Request::Get { token, path });
     }
 
-    fn info_reply(&mut self, part: InfoPart, result: Result<String, String>) {
+    fn info_reply(&mut self, page: u64, part: InfoPart, result: Result<String, String>) {
         let value: serde_json::Value = result.ok().and_then(|b| serde_json::from_str(&b).ok()).unwrap_or_default();
         match part {
-            InfoPart::StartRadio => {
+            InfoPart::StartRadio { room, title, kind } => {
                 let uri = value.get("uri").and_then(|v| v.as_str()).unwrap_or("").to_owned();
                 if uri.is_empty() {
                     return self.show_toast(self.t(Key::ActionFailed).to_owned());
                 }
-                let info = self.info.as_ref();
-                let title = info.and_then(|i| i.extended.pointer("/related_play/title")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
-                let kind = info.and_then(|i| i.extended.pointer("/related_play/item_type")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
                 let metadata = value.get("metadata").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-                let item = Item { uri, metadata, title, kind, ..Default::default() };
-                self.zone_post("source", sending::source_body(&item, ""));
+                let body = sending::source_body(&Item { uri, metadata, title, kind, ..Default::default() }, "");
+                match room == LOCAL_UUID {
+                    true => self.local_command("source", &body),
+                    false => self.post(format!("/api/zones/{}/source", encode(&room)), body),
+                }
                 return;
             }
             InfoPart::Text => {
@@ -7768,7 +7896,7 @@ impl App {
                 return;
             }
             InfoPart::UserPlaylists => {
-                if let Some(info) = &mut self.info {
+                if let Some(info) = self.info_on(page) {
                     info.user_playlists = value.get("available").and_then(|v| v.as_bool()).unwrap_or(false);
                 }
                 return self.refresh(|_| false);
@@ -7776,7 +7904,7 @@ impl App {
             _ => {}
         }
         let zone = encode(&self.browse_room());
-        let Some(info) = &mut self.info else { return };
+        let Some(info) = self.info_on(page) else { return };
         info.waiting = info.waiting.saturating_sub(1);
         let mut late = Vec::new();
         let mut probe = None;
@@ -7801,19 +7929,19 @@ impl App {
                     }
                 }
             }
-            InfoPart::StartRadio | InfoPart::Text | InfoPart::UserPlaylists => {}
+            InfoPart::StartRadio { .. } | InfoPart::Text | InfoPart::UserPlaylists => {}
         }
         let settled = info.waiting == 0;
         for (part, path) in late {
-            self.info_get(part, path);
+            self.info_get(page, part, path);
         }
         if let Some(path) = probe {
-            self.info_get(InfoPart::UserPlaylists, path);
+            self.info_get(page, InfoPart::UserPlaylists, path);
         }
         if settled {
             for screen in &mut self.stack {
                 if let Screen::List(l) = screen {
-                    if l.kind == Kind::Info {
+                    if l.id == page {
                         l.loading = false;
                     }
                 }
@@ -7822,8 +7950,8 @@ impl App {
         self.refresh(|_| false);
     }
 
-    fn info_prose(&self) -> String {
-        let Some(info) = &self.info else { return String::new() };
+    fn info_prose(&self, list: &ListScreen) -> String {
+        let Some(info) = &list.info else { return String::new() };
         info.lines()
             .into_iter()
             .map(|(line, value)| {
@@ -7847,14 +7975,17 @@ impl App {
     }
 
     /// The rows, once every answer is in (Sonora draws them together).
-    fn info_entries(&self) -> Vec<Entry> {
+    fn info_entries(&self, list: &ListScreen) -> Vec<Entry> {
         let t = |key| self.t(key);
-        let Some(info) = &self.info else { return Vec::new() };
+        let Some(info) = &list.info else { return Vec::new() };
         if info.waiting > 0 {
             return Vec::new();
         }
         let kind = info.kind();
         let episode = info.episode();
+        // An artist, a playlist, or a folder is no song: the rows that keep
+        // it say so in plain words.
+        let folder = info.folder();
         let favorite = match info.favorite() {
             Some(f) => Entry::new(t(Key::RemoveFavorite), Action::InfoDo(InfoAct::RemoveFavorite(f.id.clone()))).menu_lead("Star"),
             None => {
@@ -7866,6 +7997,8 @@ impl App {
                     Key::AddBookFavorite
                 } else if episode {
                     Key::AddEpisodeFavorite
+                } else if folder {
+                    Key::AddFavorite
                 } else {
                     Key::AddSongFavorite
                 };
@@ -7876,11 +8009,11 @@ impl App {
         if info.station {
             let mut rows = Vec::new();
             if info.sid == 254 {
-                rows.push(match info.my_station() {
-                    Some(s) => Entry::new(t(Key::RemoveMyStations), Action::InfoDo(InfoAct::RemoveMyStation(s.id.clone()))),
-                    None => Entry::new(t(Key::AddMyStations), Action::InfoDo(InfoAct::AddMyStation)),
-                }
-                .menu_lead("Radio"));
+                let row = match info.my_station() {
+                    Some(s) => Some(Entry::new(t(Key::RemoveMyStations), Action::InfoDo(InfoAct::RemoveMyStation(s.id.clone())))),
+                    None => (!info.uri.is_empty() && !info.station_name().is_empty()).then(|| Entry::new(t(Key::AddMyStations), Action::InfoDo(InfoAct::AddMyStation))),
+                };
+                rows.extend(row.map(|row| row.menu_lead("Radio")));
                 if info.item.is_none() && !info.show_id.is_empty() && !info.show_name.is_empty() {
                     rows.push(Entry::new(t(Key::AddMyShows), Action::InfoDo(InfoAct::AddMyShow)).menu_lead("Radio"));
                 }
@@ -7890,6 +8023,13 @@ impl App {
         }
         let ext = &info.extended;
         let text = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_owned();
+        // The album, the artist, or the podcast it is from has its own Info &
+        // Options, as in the desktop apps, read as the same account.
+        let about = |key: Key, id: &str, title: &str, item_type: &str, art: String| {
+            let item = Item { id: text(&info.meta, id), title: text(&info.meta, title), item_type: item_type.to_owned(), is_container: true, service_id: Some(info.sid), sn: info.account.clone(), art, ..Default::default() };
+            (!item.id.is_empty()).then(|| Entry::opens(t(key), Kind::Info).with(Action::OpenInfo(Some(Box::new(item)))))
+        };
+        let artist = || about(Key::ArtistInfo, "artist_id", "artist", "artist", String::new());
         let not_whole = !matches!(kind.as_str(), "album" | "artist" | "playlist");
         let related_play = ext.get("related_play").filter(|v| !v.is_null() && !text(v, "id").is_empty()).is_some() && not_whole;
         let menu = info.menu_rows();
@@ -7898,9 +8038,9 @@ impl App {
             rows.push(Entry::new(t(Key::StartRadio), Action::InfoDo(InfoAct::StartRadio)).menu_lead("Radio"));
         }
         // The service's own playlists, where it keeps any for the account.
-        let song = !episode && !matches!(kind.as_str(), "album" | "artist" | "playlist" | "audiobook");
+        let song = !episode && !folder && !matches!(kind.as_str(), "album" | "artist" | "playlist" | "audiobook");
         if info.user_playlists && song {
-            let label = strings::fill(t(Key::AddToServicePlaylist), &[("service", &self.info_account_shown())]);
+            let label = strings::fill(t(Key::AddToServicePlaylist), &[("service", &self.info_account_shown(info))]);
             rows.push(Entry::opens(label, Kind::ServicePlaylists(info.sid)).menu_lead("Playlist"));
         }
         for (item, label) in menu {
@@ -7921,25 +8061,18 @@ impl App {
             let kind = if text(ext, "text_type").is_empty() { "DESCRIPTION".to_owned() } else { text(ext, "text_type") };
             rows.push(Entry::opens(text_label, Kind::InfoText { sid: info.sid, item: text(ext, "text"), kind }));
         }
-        let meta = &info.meta;
         if kind == "album" {
-            if let Some(item) = &info.item {
-                rows.push(open(t(Key::ViewAllSongs).to_owned(), &item.id));
+            // Its page plays the whole of it, so it is told what it is.
+            if let Some(album) = info.album_page() {
+                rows.push(Entry::opens(t(Key::ViewAllSongs), Kind::Service { sid: info.sid, item: album.id.clone() }).with(Action::Item(Box::new(album), Some(info.sid))));
             }
-            if !text(meta, "artist_id").is_empty() {
-                rows.push(open(t(Key::ArtistInfo).to_owned(), &text(meta, "artist_id")));
-            }
+            rows.extend(artist());
         } else if episode {
-            if !text(meta, "podcast_id").is_empty() {
-                rows.push(open(t(Key::PodcastInfo).to_owned(), &text(meta, "podcast_id")));
-            }
+            rows.extend(about(Key::PodcastInfo, "podcast_id", "podcast", "container", String::new()));
         } else {
-            if !text(meta, "album_id").is_empty() {
-                rows.push(open(t(Key::AlbumInfo).to_owned(), &text(meta, "album_id")));
-            }
-            if !text(meta, "artist_id").is_empty() {
-                rows.push(open(t(Key::ArtistInfo).to_owned(), &text(meta, "artist_id")));
-            }
+            let own = info.item.as_ref().map(|item| item.art.clone()).unwrap_or_default();
+            rows.extend(about(Key::AlbumInfo, "album_id", "album", "album", Some(text(&info.meta, "art")).filter(|art| !art.is_empty()).unwrap_or(own)));
+            rows.extend(artist());
         }
         // A service's own actions; one that would open a web page is not
         // offered, as the controller has no browser.
@@ -7950,12 +8083,16 @@ impl App {
             }
         }
         rows.push(favorite);
-        let playlist_uri = match &info.item {
-            Some(item) => item.uri.clone(),
-            None => info.track_uri.clone(),
-        };
-        if kind != "audiobook" && !playlist_uri.is_empty() {
-            let key = if kind == "album" { Key::AddAlbumPlaylist } else if episode { Key::AddEpisodePlaylist } else { Key::AddSongPlaylist };
+        if kind != "audiobook" && !info.address().0.is_empty() {
+            let key = if kind == "album" {
+                Key::AddAlbumPlaylist
+            } else if episode {
+                Key::AddEpisodePlaylist
+            } else if folder {
+                Key::AddPlaylist
+            } else {
+                Key::AddSongPlaylist
+            };
             rows.push(Entry::opens(t(key), Kind::PlaylistPick).menu_lead("Playlist"));
         }
         // A row with no glyph of its own has CR300's sparkle.
@@ -7968,19 +8105,22 @@ impl App {
     }
 
     fn info_do(&mut self, act: InfoAct) {
-        let Some(info) = self.info.clone() else { return };
+        let Some((page, info)) = self.info_list().and_then(|l| Some((l.id, l.info.as_deref()?.clone()))) else { return };
         let zone = self.browse_room();
-        let name = if !info.container_title.is_empty() && info.item.is_none() && info.station { info.container_title.clone() } else { info.title.clone() };
-        let said = |done: &str, exists: Option<&str>, title: &str| Said { done: done.to_owned(), exists: exists.map(str::to_owned), title: title.to_owned(), failed: None, info: true };
+        let name = if info.station { info.station_name() } else { info.name() };
+        let said = |done: &str, exists: Option<&str>, title: &str| Said { done: done.to_owned(), exists: exists.map(str::to_owned), title: title.to_owned(), failed: None, info: Some(page) };
         match act {
             InfoAct::AddFavorite => {
                 let words = said(self.t(Key::AddedFavorite), Some(self.t(Key::AlreadyFavorite)), &name);
                 match &info.item {
-                    Some(item) => self.post_said(
-                        "/api/favorites/add".to_owned(),
-                        format!("{{\"zone\":{},\"uri\":{},\"metadata\":{},\"title\":{},\"art\":{},\"description\":{}}}", json_string(&zone), json_string(&item.uri), json_string(&item.metadata), json_string(&item.title), json_string(&item.art), json_string(&crate::info::describe_favorite(item, &self.service_name(info.sid)))),
-                        words,
-                    ),
+                    Some(item) => {
+                        let (uri, metadata) = info.favorite_address();
+                        self.post_said(
+                            "/api/favorites/add".to_owned(),
+                            format!("{{\"zone\":{},\"uri\":{},\"metadata\":{},\"title\":{},\"art\":{},\"description\":{}}}", json_string(&zone), json_string(&uri), json_string(&metadata), json_string(&name), json_string(&info.held_art()), json_string(&crate::info::describe_favorite(item, &self.service_name(info.sid)))),
+                            words,
+                        );
+                    }
                     None if self.is_local() => {
                         self.zone_post("favorite", String::new());
                         self.show_toast(strings::fill(self.t(Key::AddedFavorite), &[("title", &name)]));
@@ -8009,11 +8149,10 @@ impl App {
                 self.post_said("/api/radio/remove".to_owned(), format!("{{\"zone\":{},\"id\":{}}}", json_string(&zone), json_string(&id)), said(self.t(Key::RemovedMine), None, &name));
             }
             InfoAct::StartRadio => {
-                let id = info.extended.pointer("/related_play/id").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-                if id.is_empty() || info.sid == 0 {
-                    return;
-                }
-                self.info_get(InfoPart::StartRadio, format!("/api/services/{}/item?item={}&zone={}{}", info.sid, encode(&id), encode(&zone), search::as_account(&info.account)));
+                let of = |key: &str| info.extended.pointer(&format!("/related_play/{key}")).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                let id = of("id");
+                let Some(room) = self.controlled().map(|z| z.uuid.clone()).filter(|_| !id.is_empty() && info.sid != 0) else { return };
+                self.info_get(page, InfoPart::StartRadio { room, title: of("title"), kind: of("item_type") }, format!("/api/services/{}/item?item={}&zone={}{}", info.sid, encode(&id), encode(&zone), search::as_account(&info.account)));
             }
             InfoAct::ServiceFavorite(on, label) => {
                 // The service's own id for it, never the row's: a queue row's
@@ -8034,36 +8173,35 @@ impl App {
         }
     }
 
-    /// Add the Info item to a Sonos playlist, and say so once it is in.
-    fn add_to_playlist(&mut self, id: &str, title: &str) {
-        let Some(info) = &self.info else { return };
-        let zone = self.browse_room();
-        let (uri, metadata, name, source) = match &info.item {
-            Some(item) => (item.uri.clone(), item.metadata.clone(), item.title.clone(), ""),
-            None => (info.track_uri.clone(), String::new(), info.title.clone(), "Q:0"),
-        };
-        if uri.is_empty() {
-            return;
-        }
-        let done = strings::fill(self.t(Key::AddedToPlaylist), &[("playlist", title)]);
+    /// What the Info page would put in a Sonos playlist.
+    fn for_playlist(&self) -> Option<ForPlaylist> {
+        let info = self.info()?;
+        let (uri, metadata) = info.address();
+        let source = if info.item.is_some() { "" } else { "Q:0" };
+        (!uri.is_empty()).then(|| ForPlaylist { zone: self.browse_room(), uri, metadata, title: info.name(), source })
+    }
+
+    /// Add it to one, and say so once it is in.
+    fn add_to_playlist(&mut self, id: &str, playlist: &str, what: ForPlaylist) {
+        let done = strings::fill(self.t(Key::AddedToPlaylist), &[("playlist", playlist)]);
         self.post_said(
             "/api/playlists/add".to_owned(),
-            format!("{{\"zone\":{},\"id\":{},\"uri\":{},\"metadata\":{},\"title\":{},\"source_id\":{}}}", json_string(&zone), json_string(id), json_string(&uri), json_string(&metadata), json_string(&name), json_string(source)),
-            Said { done, exists: None, title: name, failed: None, info: false },
+            format!("{{\"zone\":{},\"id\":{},\"uri\":{},\"metadata\":{},\"title\":{},\"source_id\":{}}}", json_string(&what.zone), json_string(id), json_string(&what.uri), json_string(&what.metadata), json_string(&what.title), json_string(what.source)),
+            Said { done, exists: None, title: what.title, failed: None, info: None },
         );
     }
 
     /// Add the Info song to one of the service's playlists (`{"playlist":
     /// id}`) or to a new one (`{"title": name}`), and say so once it is in.
     fn add_to_service_playlist(&mut self, target: serde_json::Value, playlist: &str) {
-        let Some(info) = &self.info else { return };
-        let song = info.item.as_ref().map(|i| i.title.clone()).unwrap_or(info.title.clone());
+        let Some(info) = self.info() else { return };
+        let song = info.name();
         let mut body = serde_json::json!({ "zone": self.browse_room(), "item": info.provider_id, "account": info.account });
         merge(&mut body, target);
         let path = format!("/api/services/{}/user-playlists/add", info.sid);
         let done = strings::fill(self.t(Key::AddedToPlaylist), &[("playlist", playlist)]);
         // The answer names the playlist, not the song.
-        self.post_said(path, body.to_string(), Said { done: strings::fill(&done, &[("title", &song)]), exists: None, title: song, failed: None, info: false });
+        self.post_said(path, body.to_string(), Said { done: strings::fill(&done, &[("title", &song)]), exists: None, title: song, failed: None, info: None });
     }
 
     /// What a place of TuneIn's tree holds, looked at one level down:
@@ -8195,15 +8333,11 @@ impl App {
         }
         // The page's own rows follow what was done once its lists are read
         // again.
-        if said.info && self.info.is_some() {
+        if let Some((page, tunein)) = said.info.and_then(|page| Some((page, self.info_on(page)?.sid == 254))) {
             let zone = encode(&self.browse_room());
-            let tunein = self.info.as_ref().is_some_and(|i| i.sid == 254);
-            if let Some(i) = &mut self.info {
-                i.waiting += 1 + usize::from(tunein);
-            }
-            self.info_get(InfoPart::Favorites, format!("/api/favorites?zone={zone}"));
+            self.info_get(page, InfoPart::Favorites, format!("/api/favorites?zone={zone}"));
             if tunein {
-                self.info_get(InfoPart::Radio, format!("/api/radio?zone={zone}"));
+                self.info_get(page, InfoPart::Radio, format!("/api/radio?zone={zone}"));
             }
         }
     }
@@ -8220,26 +8354,24 @@ impl App {
 
     /// The line under a page's title, where CR300 has one: the service that
     /// Info & Options is about, and what is being added to a playlist.
-    pub(crate) fn under_title(&self, kind: &Kind) -> String {
-        match kind {
-            Kind::Info => self.info_service(),
-            Kind::PlaylistPick | Kind::ServicePlaylists(_) => self.info.as_ref().map(|i| i.item.as_ref().map_or(&i.title, |item| &item.title).clone()).unwrap_or_default(),
+    pub(crate) fn under_title(&self, list: &ListScreen) -> String {
+        match list.kind {
+            Kind::Info => list.info.as_deref().map(|info| self.info_service(info)).unwrap_or_default(),
+            Kind::PlaylistPick | Kind::ServicePlaylists(_) => self.info().map(Info::name).unwrap_or_default(),
             _ => String::new(),
         }
     }
 
-    /// The service of what the Info page is about.
-    fn info_service(&self) -> String {
-        let Some(info) = &self.info else { return String::new() };
+    /// The service of what an Info page is about.
+    fn info_service(&self, info: &Info) -> String {
         let playing = self.controlled().filter(|_| info.playing).map(|z| now_lines::service_shown(&z.transport)).unwrap_or_default();
         if playing.is_empty() && info.sid > 0 { self.service_name(info.sid) } else { playing }
     }
 
     /// The same with the name of its account, where the systems have several
     /// with that service.
-    fn info_account_shown(&self) -> String {
-        let service = self.info_service();
-        let Some(info) = &self.info else { return service };
+    fn info_account_shown(&self, info: &Info) -> String {
+        let service = self.info_service(info);
         let system = self.system_of(&self.browse_room());
         let mut of_service = 0;
         let mut nickname = "";
@@ -8255,13 +8387,14 @@ impl App {
         if of_service < 2 || nickname.is_empty() { service } else { format!("{service} ({nickname})") }
     }
 
-    /// The account of its service that the Info item came from, as a piece of
-    /// a query (Sonora's itemAccount.js): the number in its URI, unless that
-    /// is none of the system's accounts (a Spotify Connect session's), and
-    /// then the one chosen here, the first Sonora holds a login for, or the
-    /// first. Empty where nothing names one.
+    /// The account of its service that the Info item came from (Sonora's
+    /// itemAccount.js): the one it says, or the number in its URI, unless
+    /// that is none of the system's accounts (a Spotify Connect session's),
+    /// and then the one chosen here, the first Sonora holds a login for, or
+    /// the first. Empty where nothing names one.
     fn info_account(&self, info: &Info) -> String {
         let uri = match &info.item {
+            Some(item) if !item.sn.is_empty() => return self.account_held(info.sid, &item.sn),
             Some(item) => &item.uri,
             None if !info.track_uri.is_empty() => &info.track_uri,
             None => &info.uri,
@@ -8273,7 +8406,12 @@ impl App {
     /// the one it names, unless the system being browsed no longer has that.
     /// Empty where it names none.
     fn account_of_item(&self, sid: i64, uri: &str) -> String {
-        let named = crate::info::account_of(uri);
+        self.account_held(sid, crate::info::account_of(uri))
+    }
+
+    /// This account of a service, or another where the system being browsed
+    /// does not have it.
+    fn account_held(&self, sid: i64, named: &str) -> String {
         let room = self.browse_room();
         let system = self.system_of(&room).unwrap_or("");
         let held = self.accounts_held(system, sid);
@@ -8617,7 +8755,8 @@ impl App {
     }
 
     /// When an alarm set to show the clock here begins to sound, the clock
-    /// comes up, in the room it sounds in, on a screen that is lit.
+    /// comes up, in the room it sounds in, on a screen that is lit. That room
+    /// stays in hand, and Home's wheel goes to it.
     fn watch_alarms(&mut self) {
         let sounding = self
             .state
@@ -8632,8 +8771,6 @@ impl App {
             if key != self.rang && self.shows_clock(&id) {
                 if self.room != room {
                     self.set_room(room);
-                    // Home, once back, hands over the room its wheel is on.
-                    self.home_turned = true;
                 }
                 if !matches!(self.top(), Screen::Clock) {
                     self.stack.push(Screen::Clock);
@@ -8675,6 +8812,9 @@ impl App {
         // A list that opens is not being edited, whatever was left on.
         if self.lib_edit.as_ref() == Some(&kind) {
             self.lib_edit = None;
+        }
+        if kind == Kind::Queue {
+            self.queue_edit = false;
         }
         // The cover goes from beside the menu to its place by the words.
         if kind == Kind::Lyrics && self.settings.lyrics_agreed && matches!(self.top(), Screen::List(l) if l.kind == Kind::NowMenu) {
@@ -8817,9 +8957,9 @@ impl App {
             self.info_text = None;
             list.loading = true;
             let zone = encode(&self.browse_room());
-            let of = search::as_account(self.info.as_ref().map_or("", |i| &i.account));
+            let of = search::as_account(self.info().map_or("", |i| &i.account));
             let path = format!("/api/services/{sid}/text?item={}&type={}&zone={zone}{of}", encode(item), encode(kind));
-            self.info_get(InfoPart::Text, path);
+            self.info_get(list.id, InfoPart::Text, path);
         }
         if list.kind == Kind::Styles {
             // At the kind of the style kept.
@@ -8844,14 +8984,17 @@ impl App {
             let first = list.entries.iter().position(|e| !e.dim && !e.head).unwrap_or(0);
             list.jump(first);
         }
-        if list.kind == Kind::Queue {
-            self.queue_edit = false;
-            // Open the queue at the playing track.
+        // Open the queue at the playing track.
+        let queue = list.kind == Kind::Queue;
+        if queue {
             if let Some(n) = self.controlled().filter(|z| z.transport.on_queue()).map(|z| z.transport.track_number as usize) {
-                list.jump(n.saturating_sub(1).min(PAGE - 1));
+                list.jump(n.saturating_sub(1));
             }
         }
         self.stack.push(Screen::List(list));
+        if queue {
+            self.mark_queue();
+        }
     }
 
     fn pop(&mut self) {
@@ -9271,10 +9414,11 @@ impl App {
                         match service {
                             Some(_) => self.add_to_service_playlist(serde_json::json!({ "title": title }), &title),
                             None => {
+                                let Some(what) = self.for_playlist() else { return };
                                 let token = self.next_id;
                                 self.next_id += 1;
-                                self.new_playlist = Some((token, title.clone()));
-                                let body = serde_json::json!({ "zone": self.browse_room(), "title": title });
+                                let body = serde_json::json!({ "zone": what.zone, "title": title });
+                                self.new_playlist = Some((token, title.clone(), what));
                                 self.requests.push(Request::PostFor { token, path: "/api/playlists".to_owned(), body: body.to_string() });
                             }
                         }
@@ -9639,15 +9783,19 @@ impl App {
             Action::Jump(n) => {
                 // In edit mode a song's row asks what to do with it.
                 if self.queue_edit && from == Kind::Queue {
-                    let (title, item) = match self.top() {
-                        Screen::List(l) => (l.focused().map(|e| e.title.clone()).unwrap_or_default(), self.queue_items.get(&n).cloned()),
-                        _ => (String::new(), None),
+                    let title = match self.top() {
+                        Screen::List(l) => l.focused().map(|e| e.title.clone()).unwrap_or_default(),
+                        _ => String::new(),
                     };
+                    let item = if self.is_local() { self.local_queue_item(n) } else { self.queue_items.get(&n).cloned() };
                     return self.push(Kind::QueueRow(n), title, item.map(Box::new));
                 }
+                let local = self.is_local();
                 let playing = self.controlled().is_some_and(|z| z.transport.is_playing);
                 self.zone_post("seek", format!("{{\"track\":{n}}}"));
-                if !playing {
+                // (This device plays the song it goes to. Told to play as
+                // well, it would take up the one it had.)
+                if !playing && !local {
                     self.zone_post("transport/play", String::new());
                 }
                 if from != Kind::Queue {
@@ -9655,11 +9803,14 @@ impl App {
                 }
                 // The song chosen shows at once, from its start, until the
                 // room says it is on it (CR300's picked).
-                if let (false, Some(item), Some(uuid)) = (self.is_local(), self.queue_items.get(&n).cloned(), self.controlled().map(|z| z.uuid.clone())) {
-                    if let Some(zone) = self.state.zones.iter_mut().find(|z| z.uuid == uuid) {
-                        let real = zone.transport.clone();
-                        show_picked(&mut zone.transport, n, &item);
-                        self.picked = Some(Picked { uuid, number: n, item, real, age: 0.0 });
+                if local {
+                    self.local_ahead(n);
+                } else if let (Some(item), Some(uuid)) = (self.queue_items.get(&n).cloned(), self.controlled().map(|z| z.uuid.clone())) {
+                    let mut picked = self.pick_song(uuid, n, item, String::new());
+                    if let Some(zone) = self.state.zones.iter_mut().find(|z| z.uuid == picked.uuid) {
+                        picked.real = zone.transport.clone();
+                        show_picked(&mut zone.transport, &picked);
+                        self.picked = Some(picked);
                         self.sync_position();
                     }
                 }
@@ -9840,7 +9991,9 @@ impl App {
             }
             Action::InfoDo(act) => self.info_do(act),
             Action::AddToPlaylist(id, title) => {
-                self.add_to_playlist(&id, &title);
+                if let Some(what) = self.for_playlist() {
+                    self.add_to_playlist(&id, &title, what);
+                }
                 self.pop();
             }
             Action::AddToServicePlaylist(id, title) => {
@@ -10721,9 +10874,7 @@ impl App {
         }
         if matches!(self.top(), Screen::List(l) if l.kind == Kind::Lyrics) {
             // Another song: its words, looked up.
-            let key = self.lyrics_song().map(|s| s.key());
-            if key.is_some() && self.lyrics.as_ref().map(|l| &l.0) != key.as_ref() && self.lyrics_token.as_ref().map(|l| &l.1) != key.as_ref() {
-                self.want_lyrics();
+            if self.want_lyrics() {
                 self.refresh(|_| false);
             }
             self.follow_lyrics(false);
@@ -11119,8 +11270,8 @@ impl App {
                 if list.kind == Kind::NowMenu {
                     wanted.extend(self.rating_pictures());
                 }
-                if list.kind == Kind::Info && self.info.as_ref().is_some_and(|info| !info.playing) {
-                    squares.extend(self.info_picture().map(|p| (p, PREVIEW_ART)));
+                if list.info.as_ref().is_some_and(|info| !info.playing) {
+                    squares.extend(self.info_picture(list).map(|p| (p, PREVIEW_ART)));
                 } else if let Some(zone) = self.controlled() {
                     wanted.extend(self.covers_in_turn(zone).into_iter().map(|p| (p, COVER_SIZE)));
                 }
@@ -11281,14 +11432,21 @@ const PLUGGED_MS: u16 = 180;
 
 
 /// A transport read as already on a song chosen in the queue, from its
-/// start.
-fn show_picked(t: &mut Transport, number: u32, item: &Item) {
+/// start. How it is recorded is not known before the room is on it.
+fn show_picked(t: &mut Transport, picked: &Picked) {
+    let (item, (sid, service, system)) = (&picked.item, &picked.service);
+    t.service_id = (*sid > 0).then_some(*sid);
+    if *sid <= 0 || !service.is_empty() {
+        t.service_name = service.clone();
+    }
+    t.service_system = system.clone();
+    local_room::clear_format(t);
     t.title = item.title.clone();
     t.artist = item.artist.clone();
     t.album = item.album.clone();
     t.album_art_uri.clear();
     t.provider_art_uri = item.art.clone();
-    t.track_number = number;
+    t.track_number = picked.number;
     if !item.uri.is_empty() {
         t.track_uri = item.uri.clone();
     }
