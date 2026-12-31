@@ -107,6 +107,8 @@ const PREPARED_LIMIT: Duration = Duration::from_secs(15);
 /// The platform asks to sleep while the screen is lit only by mistake or
 /// by a race with a key press; refuse if a key was pressed this recently.
 const WAKE_GUARD: Duration = Duration::from_secs(30);
+/// How long the app's end may wait for the backend to take its last word.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// The player runs with 50 ms of timer slack to save power, which is far too
 /// loose to pace frames. Tighten it only while something moves.
@@ -733,6 +735,11 @@ pub fn run(device: impl Device) -> Result<(), Box<dyn std::error::Error>> {
                 app.set_wifi(state);
             }
             for request in app.take_wifi_requests() {
+                // The system knows at once what the radio can take seconds to
+                // say.
+                if let (sonora_ui::wifi::Request::Look(number), Some(has)) = (&request, network.as_ref().and_then(|n| n.has_address())) {
+                    app.set_looked(*number, has);
+                }
                 let _ = commands.send(match request {
                     sonora_ui::wifi::Request::Scan => wifi::Command::Scan,
                     sonora_ui::wifi::Request::Join { name, password, hidden } => wifi::Command::Join { name, password, hidden },
@@ -741,14 +748,16 @@ pub fn run(device: impl Device) -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
             // The system may know of an address before the radio finds the
-            // time to say so.
+            // time to say so. What this player plays itself may wait for that
+            // in the dark as well.
+            let awaited = screen.lit || app.local_waits();
             if let (Some(every), Some(network)) = (app.address_every(), &network) {
-                if screen.lit && address_look.elapsed().as_secs_f32() >= every {
+                if awaited && address_look.elapsed().as_secs_f32() >= every {
                     address_look = Instant::now();
-                    app.set_address(network.has_address());
+                    app.set_address(network.has_address() == Some(true));
                 }
             }
-            let resting = !screen.lit;
+            let resting = !awaited;
             if resting != wifi_resting {
                 wifi_resting = resting;
                 let _ = commands.send(wifi::Command::Rest(resting));
@@ -953,11 +962,14 @@ pub fn run(device: impl Device) -> Result<(), Box<dyn std::error::Error>> {
         // The player's own output: what the app asks of it, how far it has
         // got, and its end.
         if let Some(player) = &mut player {
-            for out in app.take_local_out() {
-                if !matches!(out, sonora_ui::app::LocalOut::Gain(_)) {
-                    eprintln!("player: {out:?}");
-                }
-                player.apply(out);
+            let outs = app.take_local_out();
+            for out in outs.iter().filter(|out| !matches!(out, sonora_ui::app::LocalOut::Gain(_))) {
+                eprintln!("player: {out:?}");
+            }
+            player.apply_all(outs);
+            if player.went_on() {
+                eprintln!("player: on to what was ready");
+                app.local_went_on();
             }
             if player.settle() {
                 app.local_played_out();
@@ -967,7 +979,7 @@ pub fn run(device: impl Device) -> Result<(), Box<dyn std::error::Error>> {
                 let lasts = player.lasts();
                 eprintln!("player: {end:?}{}", if lasts { ", but for its last seconds" } else { "" });
                 if end == local::End::Broke {
-                    app.local_broke();
+                    app.local_broke(player.spent());
                 }
                 if lasts { app.local_ending() } else { app.local_ended(end == local::End::Unplayed) }
                 if player.playing() {
@@ -978,7 +990,10 @@ pub fn run(device: impl Device) -> Result<(), Box<dyn std::error::Error>> {
                 last_report = now;
                 app.local_progress(player.position(), player.length(), true);
             } else if !player.playing() && player.lasts() {
-                app.local_waits(player.length());
+                app.local_says_length(player.length());
+            }
+            if let Some(dry) = player.dry() {
+                app.local_dry(dry.seconds, dry.begun, dry.live);
             }
         }
         // Where the sound goes: a change moves what plays at once.
@@ -1049,7 +1064,7 @@ pub fn run(device: impl Device) -> Result<(), Box<dyn std::error::Error>> {
         // Dark for long enough, the player itself sleeps. The system
         // refuses while a cable is in, so then it is not asked.
         if let Some(platform) = platform.as_ref().filter(|_| !scripted && seconds.is_none()) {
-            let free = !screen.lit && screen.prepared.is_none() && streaming.is_none() && !playing_here && !platform.on_cable();
+            let free = !screen.lit && screen.prepared.is_none() && streaming.is_none() && !playing_here && !app.local_waits() && !platform.on_cable();
             let passed = std::mem::replace(&mut last_rest, now);
             if app.rest((now - passed).as_secs_f32(), free) {
                 eprintln!("asking to sleep");
@@ -1136,7 +1151,11 @@ pub fn run(device: impl Device) -> Result<(), Box<dyn std::error::Error>> {
         if playing_here {
             wait = wait.min(Duration::from_millis(250));
         }
-        if let Some(every) = app.address_every().filter(|_| screen.lit && network.is_some()) {
+        // The next song is shown as it is heard.
+        if let Some(next) = player.as_ref().filter(|player| player.playing()).and_then(|player| player.next_in()) {
+            wait = wait.min(next.max(Duration::from_millis(5)));
+        }
+        if let Some(every) = app.address_every().filter(|_| (screen.lit || app.local_waits()) && network.is_some()) {
             wait = wait.min(Duration::from_secs_f32(every));
         }
         // The cable is looked at every second, the screen lit or not, so
@@ -1204,6 +1223,18 @@ pub fn run(device: impl Device) -> Result<(), Box<dyn std::error::Error>> {
         // Where the player's own room is, so a start soon after takes it up.
         app.local_leaving();
         let _ = host::save_settings(&settings_file, app.settings());
+        // What was heard here is told of while the backend is still there.
+        let told = Instant::now() + LAST_WORDS;
+        loop {
+            send(&mut app, &client, read_only, None, &mut start_log);
+            if !app.local_telling() || Instant::now() >= told {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            for event in client.iter().flat_map(|client| client.events.try_iter()) {
+                app.event(event);
+            }
+        }
     }
     if let Some(reports) = &mut reports {
         reports.end(&mut app, || device.clock());

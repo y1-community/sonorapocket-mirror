@@ -6,14 +6,21 @@
 //! MPEG-TS pieces (AAC in ADTS frames, or MPEG audio), packed audio as it
 //! is, and fragmented MP4 after its opening piece. A live playlist is read
 //! again as it grows, and played from a few pieces short of its end, as
-//! hls.js plays one. A playlist whose pieces are encrypted is not played.
+//! hls.js plays one. Begun again after its connection gave out, it goes on
+//! with the first piece not had yet. Pieces locked with a key that the playlist
+//! names (AES-128) are opened with it; those of a DRM system are not played.
 
 use std::collections::VecDeque;
 use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::local::Alive;
+use aes::cipher::block_padding::Pkcs7;
+use aes::cipher::{BlockModeDecrypt, KeyIvInit};
+
+use crate::local::{Alive, Fault};
 
 /// How many pieces short of a live playlist's end playback begins
 /// (hls.js's liveSyncDurationCount).
@@ -23,6 +30,9 @@ const PLAYLIST_MOST: u64 = 1 << 20;
 const PIECE_MOST: u64 = 32 << 20;
 /// Times a piece is asked for before it is passed over.
 const PIECE_TRIES: usize = 2;
+/// A server that says nothing for this long is asked again: the connection
+/// may be one of a network that has gone since.
+const ANSWERS_WITHIN: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(8) };
 /// How long a live playlist may give nothing to play before the station has
 /// failed, as one sent in one piece has that sends nothing. Pieces come once
 /// in their own length, so a playlist of long ones has twice that.
@@ -55,10 +65,19 @@ impl Kind {
 /// byte, and its length.
 type Range = (u64, u64);
 
+/// How a piece is locked: with the key at an address, and the block that its
+/// first one is chained to.
 #[derive(Clone, Debug, PartialEq)]
+struct Lock {
+    key: String,
+    iv: [u8; 16],
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Piece {
     url: String,
     range: Option<Range>,
+    lock: Option<Lock>,
     seq: u64,
     seconds: f32,
 }
@@ -70,8 +89,42 @@ struct Media {
     target: f32,
     ended: bool,
     /// The opening piece of fragmented MP4 (EXT-X-MAP).
-    init: Option<(String, Option<Range>)>,
+    init: Option<Piece>,
+    /// Some of it is locked in a way that can't be opened here.
     encrypted: bool,
+}
+
+/// The key a playlist has named last, which is for all that comes after it.
+#[derive(Default)]
+struct Key {
+    /// One that any player may use: its address, and the first block where the
+    /// playlist gives one.
+    plain: Option<(String, Option<[u8; 16]>)>,
+    /// One for a DRM system's own players. It may stand beside the other.
+    other: bool,
+}
+
+impl Key {
+    fn read(&mut self, tag: &str, base: &str) {
+        let plain = attribute(tag, "KEYFORMAT").is_none_or(|format| format == "identity");
+        if plain {
+            self.plain = None;
+        }
+        match (attribute(tag, "METHOD").as_deref(), attribute(tag, "URI")) {
+            (None | Some("NONE"), _) => *self = Key::default(),
+            (Some("AES-128"), Some(uri)) if plain => {
+                let iv = attribute(tag, "IV").and_then(|iv| u128::from_str_radix(iv.get(2..)?, 16).ok()).map(u128::to_be_bytes);
+                self.plain = Some((if uri.starts_with("data:") { uri } else { join(base, &uri) }, iv));
+            }
+            _ => self.other = true,
+        }
+    }
+
+    /// The lock of piece `seq`, whose number is its first block if the
+    /// playlist gives none.
+    fn lock(&self, seq: u64) -> Option<Lock> {
+        self.plain.as_ref().map(|(key, iv)| Lock { key: key.clone(), iv: iv.unwrap_or(u128::from(seq).to_be_bytes()) })
+    }
 }
 
 /// `link` as an address, read against the playlist at `base`.
@@ -131,6 +184,7 @@ fn parse_media(text: &str, base: &str) -> Media {
     let mut seq = 0u64;
     let mut seconds = None;
     let mut range: Option<String> = None;
+    let mut key = Key::default();
     // Where the last range ended, and in which file.
     let mut ranged: (String, u64) = Default::default();
     for line in text.lines().map(str::trim) {
@@ -143,18 +197,20 @@ fn parse_media(text: &str, base: &str) -> Media {
         } else if let Some(v) = line.strip_prefix("#EXTINF:") {
             seconds = Some(v.split(',').next().unwrap_or("").trim().parse().unwrap_or(0.0));
         } else if let Some(v) = line.strip_prefix("#EXT-X-MAP:") {
-            media.init = attribute(v, "URI").map(|u| (join(base, &u), attribute(v, "BYTERANGE").and_then(|r| byte_range(&r, 0))));
+            media.init = attribute(v, "URI").map(|u| Piece { url: join(base, &u), range: attribute(v, "BYTERANGE").and_then(|r| byte_range(&r, 0)), lock: key.lock(0), ..Piece::default() });
         } else if let Some(v) = line.strip_prefix("#EXT-X-BYTERANGE:") {
             range = Some(v.to_owned());
         } else if let Some(v) = line.strip_prefix("#EXT-X-KEY:") {
-            media.encrypted |= attribute(v, "METHOD").is_some_and(|m| m != "NONE");
+            key.read(v, base);
         } else if !line.is_empty() && !line.starts_with('#') {
             let url = join(base, line);
             let range = range.take().and_then(|r| byte_range(&r, if ranged.0 == url { ranged.1 } else { 0 }));
             if let Some((start, length)) = range {
                 ranged = (url.clone(), start.saturating_add(length));
             }
-            media.pieces.push(Piece { url, range, seq, seconds: seconds.take().unwrap_or(media.target) });
+            let lock = key.lock(seq);
+            media.encrypted |= key.other && lock.is_none();
+            media.pieces.push(Piece { url, range, lock, seq, seconds: seconds.take().unwrap_or(media.target) });
             seq += 1;
         }
     }
@@ -366,12 +422,16 @@ pub(crate) struct Hls {
     queue: VecDeque<Piece>,
     /// The number of the next piece wanted from a live playlist.
     next: u64,
+    /// The number of the first one not had yet, for when it is begun again.
+    had: Arc<AtomicU64>,
     live: bool,
     target: f32,
     read_at: Instant,
     /// Since when there has been nothing to give.
     waits: Option<Instant>,
     pieces: Pieces,
+    /// The key used last, and its address.
+    key: Option<(String, [u8; 16])>,
     buf: Vec<u8>,
     at: usize,
     alive: Alive,
@@ -381,28 +441,36 @@ impl Hls {
     /// The playlist `response` answered for `url`, joined from the piece
     /// `from` seconds falls in. With the stream: its kind as a file name's
     /// extension, its length (0 for a live one), and where in it the
-    /// joined stream begins.
-    pub(crate) fn open(agent: ureq::Agent, url: &str, response: ureq::Response, from: f32, alive: Alive) -> Result<(Hls, &'static str, f32, f32), String> {
+    /// joined stream begins. A live one begins a few pieces short of its end,
+    /// but with none before the first that has not been `had`.
+    pub(crate) fn open(url: &str, response: ureq::Response, from: f32, alive: Alive, had: Arc<AtomicU64>) -> Result<(Hls, &'static str, f32, f32), Fault> {
+        let none = |why: &str| Fault::Unplayable(why.to_owned());
+        let agent = ureq::AgentBuilder::new().timeout_connect(ANSWERS_WITHIN).timeout_read(ANSWERS_WITHIN).build();
         let mut text = read_text(response)?;
         let mut base = url.to_owned();
         if text.contains("#EXT-X-STREAM-INF") {
-            let chosen = variant(&text, &base).ok_or("no stream in the playlist that plays here")?;
-            let response = agent.get(&chosen).call().map_err(|e| e.to_string())?;
+            let chosen = variant(&text, &base).ok_or_else(|| none("no stream in the playlist that plays here"))?;
+            let response = agent.get(&chosen).call()?;
             base = response.get_url().to_owned();
             text = read_text(response)?;
         }
         let media = parse_media(&text, &base);
         if media.encrypted {
-            return Err("its pieces are encrypted".into());
+            return Err(none("its pieces are for a DRM system's own players"));
         }
         if media.pieces.is_empty() {
-            return Err("an empty playlist".into());
+            return Err(none("an empty playlist"));
         }
         let live = !media.ended;
         let length = if live { 0.0 } else { media.pieces.iter().map(|p| p.seconds).sum() };
         let (mut first, mut at) = (0, 0.0);
         if live {
-            first = media.pieces.len().saturating_sub(LIVE_BEHIND);
+            let (count, had) = (media.pieces.len(), had.load(Ordering::SeqCst));
+            first = count.saturating_sub(LIVE_BEHIND);
+            // (Unless its count has begun again as well.)
+            if media.pieces[count - 1].seq + 1 >= had {
+                first = first.max(media.pieces.iter().take_while(|p| p.seq < had).count().min(count - 1));
+            }
         } else {
             while first + 1 < media.pieces.len() && at + media.pieces[first].seconds <= from {
                 at += media.pieces[first].seconds;
@@ -411,28 +479,51 @@ impl Hls {
         }
         let mut queue: VecDeque<Piece> = media.pieces[first..].iter().cloned().collect();
         let next = queue.back().map_or(0, |p| p.seq + 1);
-        let opening = queue.pop_front().ok_or("an empty playlist")?;
-        let mut hls = Hls { agent, playlist: base, queue, next, live, target: media.target.max(1.0), read_at: Instant::now(), waits: None, pieces: Pieces::Packed, buf: Vec::new(), at: 0, alive };
+        let opening = queue.pop_front().ok_or_else(|| none("an empty playlist"))?;
+        let mut hls = Hls { agent, playlist: base, queue, next, had, live, target: media.target.max(1.0), read_at: Instant::now(), waits: None, pieces: Pieces::Packed, key: None, buf: Vec::new(), at: 0, alive };
         // The first piece says what the audio is.
-        let bytes = hls.fetch(&opening.url, opening.range)?;
-        let (pieces, kind) = sniff(&bytes, media.init.is_some()).ok_or("pieces of no audio it can read")?;
+        let bytes = hls.opened(&opening)?;
+        let (pieces, kind) = sniff(&bytes, media.init.is_some()).ok_or_else(|| none("pieces of no audio it can read"))?;
         hls.pieces = pieces;
-        if let (Some((init, range)), Kind::Mp4) = (&media.init, kind.unwrap_or(Kind::Adts)) {
-            let init = hls.fetch(init, *range)?;
+        if let (Some(init), Kind::Mp4) = (&media.init, kind.unwrap_or(Kind::Adts)) {
+            let init = hls.opened(init)?;
             hls.buf.extend(with_file_type(init));
         }
         hls.put(&bytes);
+        hls.has(opening.seq);
         let kind = match &hls.pieces {
-            Pieces::Ts(ts) => ts.kind.ok_or("no audio in its pieces")?,
+            Pieces::Ts(ts) => ts.kind.ok_or_else(|| none("no audio in its pieces"))?,
             _ => kind.unwrap_or(Kind::Adts),
         };
         eprintln!("player: HLS, {} pieces of {}{}", hls.queue.len() + 1, kind.extension(), if live { ", live" } else { "" });
         Ok((hls, kind.extension(), length, at))
     }
 
-    /// A piece: the file at `url`, or the `range` of it.
-    fn fetch(&self, url: &str, range: Option<Range>) -> Result<Vec<u8>, String> {
-        let mut last = String::new();
+    /// What is in a piece, opened with its key if it is locked.
+    fn opened(&mut self, piece: &Piece) -> Result<Vec<u8>, Fault> {
+        let none = |why: &str| Fault::Unplayable(why.to_owned());
+        let Some(lock) = &piece.lock else { return self.fetch(&piece.url, piece.range) };
+        let key = match &self.key {
+            Some((address, key)) if *address == lock.key => *key,
+            _ => {
+                let bytes = match lock.key.strip_prefix("data:") {
+                    Some(data) => data.split_once(',').map_or(Vec::new(), |(_, key)| key.into()),
+                    None => self.fetch(&lock.key, None)?,
+                };
+                bytes.try_into().map_err(|_| none("a key of another length"))?
+            }
+        };
+        self.key = Some((lock.key.clone(), key));
+        let mut bytes = self.fetch(&piece.url, piece.range)?;
+        let open = cbc::Decryptor::<aes::Aes128>::new(&key.into(), &lock.iv.into()).decrypt_padded::<Pkcs7>(&mut bytes);
+        let length = open.map_err(|_| none("a piece that its key does not open"))?.len();
+        bytes.truncate(length);
+        Ok(bytes)
+    }
+
+    /// The file at `url`, or the `range` of it.
+    fn fetch(&self, url: &str, range: Option<Range>) -> Result<Vec<u8>, Fault> {
+        let mut last = Fault::Lost(String::new());
         for _ in 0..PIECE_TRIES {
             let mut request = self.agent.get(url);
             if let Some((start, length)) = range {
@@ -449,13 +540,20 @@ impl Hls {
                     let passed = std::io::copy(&mut reader.by_ref().take(before), &mut std::io::sink());
                     match passed.and_then(|_| reader.take(most).read_to_end(&mut bytes)) {
                         Ok(_) => return Ok(bytes),
-                        Err(e) => last = e.to_string(),
+                        Err(e) => last = e.into(),
                     }
                 }
-                Err(e) => last = e.to_string(),
+                Err(e) => last = e.into(),
             }
         }
         Err(last)
+    }
+
+    /// Piece `seq` is there to be read.
+    fn has(&self, seq: u64) {
+        if self.live && self.alive.get() {
+            self.had.store(seq + 1, Ordering::SeqCst);
+        }
     }
 
     /// A piece's audio, onto what is to be read.
@@ -478,7 +576,7 @@ impl Hls {
             thread::sleep(Duration::from_millis(100));
         }
         self.read_at = Instant::now();
-        let text = match self.agent.get(&self.playlist).call().map_err(|e| e.to_string()).and_then(read_text) {
+        let text = match self.agent.get(&self.playlist).call().map_err(Fault::from).and_then(read_text) {
             Ok(text) => text,
             Err(e) => return eprintln!("player: HLS playlist: {e}"),
         };
@@ -496,9 +594,9 @@ impl Hls {
     }
 }
 
-fn read_text(response: ureq::Response) -> Result<String, String> {
+fn read_text(response: ureq::Response) -> Result<String, Fault> {
     let mut text = String::new();
-    response.into_reader().take(PLAYLIST_MOST).read_to_string(&mut text).map_err(|e| e.to_string())?;
+    response.into_reader().take(PLAYLIST_MOST).read_to_string(&mut text)?;
     Ok(text)
 }
 
@@ -524,8 +622,11 @@ impl Read for Hls {
                 return Err(std::io::Error::other("nothing new in a live playlist"));
             }
             if let Some(piece) = self.queue.pop_front() {
-                match self.fetch(&piece.url, piece.range) {
-                    Ok(bytes) => self.put(&bytes),
+                match self.opened(&piece) {
+                    Ok(bytes) => {
+                        self.put(&bytes);
+                        self.has(piece.seq);
+                    }
                     // A live stream goes on past a piece it could not have.
                     Err(e) if self.live => eprintln!("player: HLS piece passed over: {e}"),
                     Err(e) => return Err(std::io::Error::other(e)),
@@ -543,6 +644,8 @@ impl Read for Hls {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use aes::cipher::BlockModeEncrypt;
+    use std::sync::Mutex;
 
     #[test]
     fn addresses_in_a_playlist_are_read_against_it() {
@@ -559,21 +662,54 @@ pub(crate) mod tests {
         let text = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:120\n#EXTINF:9.98,\nseg120.aac\n#EXTINF:10.0,title=\"x, y\"\nseg121.aac\n";
         let media = parse_media(text, "https://example.invalid/a/list.m3u8");
         assert_eq!(media.pieces.len(), 2);
-        assert_eq!(media.pieces[1], Piece { url: "https://example.invalid/a/seg121.aac".into(), range: None, seq: 121, seconds: 10.0 });
+        assert_eq!(media.pieces[1], Piece { url: "https://example.invalid/a/seg121.aac".into(), range: None, lock: None, seq: 121, seconds: 10.0 });
         assert!(!media.ended && !media.encrypted && media.init.is_none());
         let text = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:6,\na.m4s\n#EXT-X-ENDLIST\n";
         let media = parse_media(text, "https://example.invalid/t/list.m3u8");
         assert!(media.ended && !media.encrypted);
-        assert_eq!(media.init, Some(("https://example.invalid/t/init.mp4".into(), None)));
-        let media = parse_media("#EXT-X-KEY:METHOD=AES-128,URI=\"https://example.invalid/k\"\n#EXTINF:6,\na.ts\n", "https://example.invalid/");
-        assert!(media.encrypted);
+        assert_eq!(media.init, Some(Piece { url: "https://example.invalid/t/init.mp4".into(), ..Piece::default() }));
+    }
+
+    /// How each piece of a playlist is locked, its opening one first if it has
+    /// one: by the last part of the key's address, and the first block. None
+    /// where some of it can't be opened.
+    fn locks(lines: &str) -> Option<Vec<Option<(String, u128)>>> {
+        let media = parse_media(lines, "https://example.invalid/t/list.m3u8");
+        let lock = |piece: &Piece| piece.lock.as_ref().map(|lock| (lock.key.rsplit('/').next().unwrap().to_owned(), u128::from_be_bytes(lock.iv)));
+        (!media.encrypted).then(|| media.init.iter().chain(&media.pieces).map(lock).collect())
+    }
+
+    #[test]
+    fn a_playlist_says_how_each_of_its_pieces_is_locked() {
+        // By its number, unless a first block is given; until another key.
+        let text = "#EXT-X-MEDIA-SEQUENCE:7\n#EXTINF:6,\na.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"k1\"\n#EXTINF:6,\nb.ts\n#EXTINF:6,\nc.ts\n#EXT-X-KEY:METHOD=AES-128,URI=\"/k2\",IV=0x0A\n#EXTINF:6,\nd.ts\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:6,\ne.ts\n";
+        let named = |key: &str, iv| Some((key.to_owned(), iv));
+        assert_eq!(locks(text), Some(vec![None, named("k1", 8), named("k1", 9), named("k2", 10), None]));
+        assert_eq!(parse_media(text, "https://example.invalid/t/list.m3u8").pieces[1].lock.as_ref().unwrap().key, "https://example.invalid/t/k1");
+        let text = "#EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=0xFFffFFffFFffFFffFFffFFffFFffFF01,KEYFORMAT=\"identity\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6,\na.m4s\n";
+        assert_eq!(locks(text), Some(vec![named("k", u128::MAX - 254); 2]));
+    }
+
+    #[test]
+    fn what_only_a_drm_systems_players_can_open_is_told_apart() {
+        let piece = "#EXTINF:6,\na.ts\n";
+        let theirs = "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://k\",KEYFORMAT=\"com.apple.streamingkeydelivery\"\n";
+        let ours = "#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n";
+        assert_eq!(locks(&format!("{theirs}{piece}")), None);
+        assert_eq!(locks(&format!("#EXT-X-KEY:METHOD=AES-128,URI=\"k\",KEYFORMAT=\"other\"\n{piece}")), None);
+        assert_eq!(locks(&format!("#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n{piece}")), None);
+        // Two for the same pieces, and one after the other.
+        assert_eq!(locks(&format!("{theirs}{ours}{piece}")), Some(vec![Some(("k".into(), 0))]));
+        assert_eq!(locks(&format!("{ours}{theirs}{piece}")), Some(vec![Some(("k".into(), 0))]));
+        assert_eq!(locks(&format!("{ours}{piece}#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"k\"\n{piece}")), None);
+        assert_eq!(locks(&format!("{theirs}#EXT-X-KEY:METHOD=NONE\n{piece}")), Some(vec![None]));
     }
 
     #[test]
     fn pieces_that_are_parts_of_one_file_are_told_apart() {
         let text = "#EXT-X-MAP:URI=\"a.mp4\",BYTERANGE=\"800@0\"\n#EXTINF:6,\n#EXT-X-BYTERANGE:1000@800\na.mp4\n#EXTINF:6,\n#EXT-X-BYTERANGE:500\na.mp4\n#EXTINF:6,\nb.mp4\n#EXTINF:6,\n#EXT-X-BYTERANGE:70\nb.mp4\n#EXT-X-ENDLIST\n";
         let media = parse_media(text, "https://example.invalid/t/list.m3u8");
-        assert_eq!(media.init, Some(("https://example.invalid/t/a.mp4".into(), Some((0, 800)))));
+        assert_eq!(media.init, Some(Piece { url: "https://example.invalid/t/a.mp4".into(), range: Some((0, 800)), ..Piece::default() }));
         assert_eq!(media.pieces.iter().map(|p| p.range).collect::<Vec<_>>(), [Some((800, 1000)), Some((1800, 500)), None, Some((0, 70))]);
         assert_eq!(byte_range("x@1", 0), None);
     }
@@ -671,11 +807,20 @@ pub(crate) mod tests {
     /// A station on this computer: its playlist names two pieces of a second
     /// at first, and one more each time it is read, until there are `most`.
     pub(crate) fn station(most: usize) -> String {
+        station_asked(most, 1, usize::MAX).0
+    }
+
+    /// The same, of so many pieces more than `named` at first, which says
+    /// nothing the first time it is asked for piece `mute`. With the pieces it
+    /// has been asked for.
+    fn station_asked(most: usize, mut named: usize, mut mute: usize) -> (String, Arc<Mutex<Vec<usize>>>) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/live.m3u8", listener.local_addr().unwrap());
+        let pieces: Arc<Mutex<Vec<usize>>> = Arc::default();
+        let asked_for = pieces.clone();
         thread::spawn(move || {
-            let mut named = 1;
+            let mut kept = Vec::new();
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
@@ -686,21 +831,161 @@ pub(crate) mod tests {
                     let pieces: String = (0..named).map(|n| format!("#EXTINF:1,\n{n}.mp3\n")).collect();
                     format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n{pieces}").into_bytes()
                 } else {
+                    let piece = asked.split(['/', '.']).nth(1).and_then(|n| n.parse().ok()).unwrap();
+                    asked_for.lock().unwrap().push(piece);
+                    if piece == mute {
+                        mute = usize::MAX;
+                        kept.push(stream);
+                        continue;
+                    }
                     quiet()
                 };
                 let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(&body));
             }
         });
-        url
+        (url, pieces)
+    }
+
+    /// Sixteen letters by chance, for a key: none stands in the code, not
+    /// even for a test.
+    fn by_chance() -> [u8; 16] {
+        use std::hash::{BuildHasher, RandomState};
+        std::array::from_fn(|_| b'a' + (RandomState::new().hash_one(()) % 26) as u8)
+    }
+
+    fn locked(plain: &[u8], key: &[u8; 16], iv: u128) -> Vec<u8> {
+        let mut bytes = [plain, &[0; 16]].concat();
+        let length = cbc::Encryptor::<aes::Aes128>::new(&(*key).into(), &iv.to_be_bytes().into()).encrypt_padded::<Pkcs7>(&mut bytes, plain.len()).unwrap().len();
+        bytes.truncate(length);
+        bytes
+    }
+
+    /// Serves files by their names, and tells which it has been asked for.
+    fn files(files: Vec<(&'static str, Vec<u8>)>) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/list.m3u8", listener.local_addr().unwrap());
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let asked_for = asked.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let Some(Ok(line)) = lines.next() else { continue };
+                while lines.next().is_some_and(|line| line.is_ok_and(|line| !line.is_empty())) {}
+                let name = line.split(['/', ' ']).nth(2).unwrap().to_owned();
+                let body = files.iter().find(|(file, _)| *file == name).map(|(_, body)| body.as_slice());
+                let head = format!("HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", if body.is_some() { "200 OK" } else { "404 Not Found" }, body.map_or(0, <[u8]>::len));
+                // Before it is served: a test goes on as soon as it has the last.
+                asked_for.lock().unwrap().push(name);
+                let _ = stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body.unwrap_or(&[])));
+            }
+        });
+        (url, asked)
+    }
+
+    #[test]
+    fn locked_pieces_are_opened_with_the_keys_the_playlist_names() {
+        let (one, two) = (by_chance(), by_chance());
+        // The number of the first piece, and the block one is locked from.
+        let (first, block) = (u128::from(by_chance()[0]), u128::from_be_bytes(by_chance()));
+        // A frame that tells the pieces apart, of a length that is no
+        // multiple of a block's.
+        let piece = |mark: u8| {
+            let mut bytes = quiet();
+            bytes[100] = mark;
+            bytes.push(mark);
+            bytes
+        };
+        let list = format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{first}\n#EXT-X-KEY:METHOD=AES-128,URI=\"one\"\n#EXTINF:1,\na\n#EXTINF:1,\nb\n#EXT-X-KEY:METHOD=AES-128,URI=\"two\",IV={block:#x}\n#EXTINF:1,\nc\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:1,\nd\n#EXT-X-KEY:METHOD=AES-128,URI=\"data:text/plain,{}\",IV={first:#x}\n#EXTINF:1,\ne\n#EXT-X-ENDLIST\n",
+            str::from_utf8(&one).unwrap()
+        );
+        let (url, asked) = files(vec![
+            ("list.m3u8", list.into()),
+            ("one", one.to_vec()),
+            ("two", two.to_vec()),
+            ("a", locked(&piece(1), &one, first)),
+            ("b", locked(&piece(2), &one, first + 1)),
+            ("c", locked(&piece(3), &two, block)),
+            ("d", piece(4)),
+            ("e", locked(&piece(5), &one, first)),
+        ]);
+        let mut hls = open(&url, &Arc::default());
+        let mut bytes = Vec::new();
+        hls.read_to_end(&mut bytes).unwrap();
+        assert!(bytes == (1..=5).flat_map(piece).collect::<Vec<_>>());
+        assert_eq!(asked.lock().unwrap()[..], ["list.m3u8", "one", "a", "b", "two", "c", "d", "e"], "each key once");
+    }
+
+    #[test]
+    fn a_lock_that_does_not_open_is_said() {
+        let (key, block) = (by_chance(), u128::from_be_bytes(by_chance()));
+        let list = format!("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key\",IV={block:#x}\n#EXTINF:1,\na\n#EXT-X-ENDLIST\n");
+        let why = |named: Vec<(&'static str, Vec<u8>)>| {
+            let (url, _) = files([vec![("list.m3u8", list.clone().into())], named].concat());
+            let response = ureq::get(&url).call().unwrap();
+            match Hls::open(&url, response, 0.0, Alive::always(), Arc::default()) {
+                Err(Fault::Unplayable(why)) => why,
+                Err(Fault::Gone(_)) => "gone".to_owned(),
+                _ => panic!("it opens"),
+            }
+        };
+        let piece = locked(&quiet(), &key, block);
+        assert_eq!(why(vec![("a", piece.clone())]), "gone");
+        assert_eq!(why(vec![("a", piece.clone()), ("key", key[..15].to_vec())]), "a key of another length");
+        assert_eq!(why(vec![("a", piece[..100].to_vec()), ("key", key.to_vec())]), "a piece that its key does not open");
+    }
+
+    fn open(url: &str, had: &Arc<AtomicU64>) -> Hls {
+        let response = ureq::get(url).call().unwrap();
+        Hls::open(url, response, 0.0, Alive::always(), had.clone()).unwrap().0
+    }
+
+    #[test]
+    fn a_live_playlist_begun_again_goes_on_with_the_first_piece_not_had() {
+        // It has ten, and one more each time it is read.
+        let (url, asked) = station_asked(40, 9, usize::MAX);
+        let had = Arc::default();
+        let mut hls = open(&url, &had);
+        let mut two = vec![0; 2 * quiet().len()];
+        hls.read_exact(&mut two).unwrap();
+        assert_eq!(asked.lock().unwrap()[..], [7, 8]);
+        // Cut off, and there again soon after.
+        drop(hls);
+        open(&url, &had);
+        assert_eq!(asked.lock().unwrap()[..], [7, 8, 9]);
+        // Long after, it begins as near to its end as ever.
+        for _ in 0..6 {
+            ureq::get(&url).call().unwrap();
+        }
+        open(&url, &had);
+        assert_eq!(asked.lock().unwrap()[3..], [15]);
+        // Its count has begun again meanwhile.
+        had.store(500, Ordering::SeqCst);
+        open(&url, &had);
+        assert_eq!(asked.lock().unwrap()[4..], [16]);
+        // With nothing new, only the last piece comes twice.
+        let (url, asked) = station_asked(10, 9, usize::MAX);
+        had.store(10, Ordering::SeqCst);
+        open(&url, &had);
+        assert_eq!(asked.lock().unwrap()[..], [9]);
+    }
+
+    #[test]
+    fn a_piece_that_does_not_come_is_asked_for_by_another_connection() {
+        let (url, asked) = station_asked(4, 1, 1);
+        let mut hls = open(&url, &Arc::default());
+        let mut bytes = Vec::new();
+        assert!(hls.read_to_end(&mut bytes).is_err());
+        assert_eq!(bytes.len(), 4 * quiet().len());
+        assert_eq!(asked.lock().unwrap()[..], [0, 1, 1, 2, 3]);
     }
 
     #[test]
     fn a_live_playlist_that_stands_still_has_failed() {
-        let url = station(3);
-        let agent = ureq::AgentBuilder::new().build();
-        let response = agent.get(&url).call().unwrap();
-        let (mut hls, ..) = Hls::open(agent, &url, response, 0.0, Alive::always()).unwrap();
+        let mut hls = open(&station(3), &Arc::default());
         let mut bytes = Vec::new();
         assert!(hls.read_to_end(&mut bytes).is_err());
         assert_eq!(bytes.len(), 3 * quiet().len(), "each piece that it had");
@@ -714,9 +999,8 @@ pub(crate) mod tests {
     fn a_playlist_from_the_environment_is_joined() {
         let Ok(url) = std::env::var("SONORA_HLS_URL") else { return };
         let from: f32 = std::env::var("SONORA_HLS_FROM").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-        let agent = ureq::AgentBuilder::new().build();
-        let response = agent.get(&url).call().unwrap();
-        let (mut hls, extension, length, at) = Hls::open(agent, &url, response, from, Alive::always()).unwrap();
+        let response = ureq::get(&url).call().unwrap();
+        let (mut hls, extension, length, at) = Hls::open(&url, response, from, Alive::always(), Arc::default()).unwrap();
         let mut bytes = Vec::new();
         hls.by_ref().take(1 << 20).read_to_end(&mut bytes).unwrap();
         eprintln!("{extension}, {length} s, begins at {at} s, {} bytes read", bytes.len());

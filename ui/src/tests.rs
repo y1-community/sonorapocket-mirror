@@ -2534,26 +2534,6 @@ fn clearing_the_queue_and_stopping_the_last_room_ask_first() {
 }
 
 #[test]
-fn the_same_press_again_while_starting_is_not_sent_twice() {
-    let mut app = app();
-    open_music(&mut app);
-    focus(&mut app, "Sonos Favorites");
-    keys(&mut app, &[Input::Select]);
-    serve(&mut app);
-    keys(&mut app, &[Input::Select]);
-    focus(&mut app, "Play Next");
-    keys(&mut app, &[Input::Select, Input::Select]);
-    focus(&mut app, "Play Next");
-    keys(&mut app, &[Input::Select]);
-    assert_eq!(posts(&mut app).len(), 1);
-    app.tick(4.0);
-    keys(&mut app, &[Input::Select]);
-    focus(&mut app, "Play Next");
-    keys(&mut app, &[Input::Select]);
-    assert_eq!(posts(&mut app).len(), 1, "later, it is a new request");
-}
-
-#[test]
 fn a_queue_row_moves_and_the_queue_is_saved_by_name() {
     let mut app = app();
     let asked = open_queue(&mut app);
@@ -2827,7 +2807,7 @@ fn a_music_service_is_added_with_the_code_shown_and_removed_once_asked() {
     keys(&mut app, &[Input::Select]);
     serve(&mut app);
     assert_eq!(titles(&app), ["Cove Podcasts", "Reef Sounds", "Tidewater Music"], "a service with no account to add is left out once in use");
-    assert_eq!(list(&app).entries[1].detail, "Sonos app only");
+    assert_eq!(list(&app).entries[1].detail, "Sign in on the provider\u{2019}s site, if offered");
     assert_eq!(list(&app).entries[2].detail, "Another account");
     keys(&mut app, &[Input::Select]);
     assert_eq!(titles(&app), ["Set up Cove Podcasts"]);
@@ -2889,6 +2869,33 @@ fn a_music_service_is_added_with_the_code_shown_and_removed_once_asked() {
     keys(&mut app, &[Input::Select]);
     serve(&mut app);
     assert_eq!(titles(&app), ["Harbor Radio"], "back on My Services, the removed service is gone");
+}
+
+/// Whether a service signs anyone in from here is learned when it is picked.
+#[test]
+fn a_service_that_refuses_a_sign_in_says_so_once_it_is_asked() {
+    let mut app = app();
+    for (row, asks) in [("Settings", false), ("Manage Music Sources", false), ("Manage Music Services", false), ("Available Services", true), ("Reef Sounds", false), ("Set up Reef Sounds", false)] {
+        focus(&mut app, row);
+        keys(&mut app, &[Input::Select]);
+        if asks {
+            serve(&mut app);
+        }
+    }
+    let token = app.take_requests().into_iter().find_map(|r| match r {
+        Request::PostFor { token, path, .. } if path == "/api/services/41/link" => Some(token),
+        _ => None,
+    });
+    app.event(Event::Reply { token: token.expect("the service is asked for a link"), result: Ok(r#"{"linked": false, "method": "app", "service": "Reef Sounds"}"#.into()) });
+    assert!(app.prose(list(&app)).starts_with("Reef Sounds does not allow signing in from Sonora"), "{}", app.prose(list(&app)));
+    assert_eq!(app.link_address(), None);
+    let mut fonts = Fonts::new();
+    for locale in crate::strings::LOCALES {
+        app.settings.locale = locale.to_owned();
+        app.draw(&mut DrawList::default(), &mut fonts);
+        let (lines, fit) = list(&app).lines.get();
+        assert!(lines > 1 && fit == lines, "{locale}: {fit} of {lines} lines shown");
+    }
 }
 
 #[test]
@@ -4290,6 +4297,95 @@ fn this_player_stands_in_until_speakers_are_found_and_is_never_remembered_for_it
     app.event(Event::Snapshot(Box::default()));
     app.event(Event::Snapshot(Box::new(sample::state())));
     assert_eq!(list(&app).focused().map(|e| e.title.as_str()), Some("Study"));
+}
+
+/// The room that was chosen can be gone for a while: its speaker starts again,
+/// or its system is found some seconds after the other. As in Sonora, only
+/// choosing another room keeps it from coming back.
+#[test]
+fn the_room_that_was_chosen_is_in_hand_again_once_it_is_there() {
+    const STUDY: &str = "RINCON_SAMPLE05";
+    let show_grouped = |app: &mut App, study: bool, grouped: bool| {
+        let mut state = sample::state();
+        state.zones.retain(|z| study || z.uuid != STUDY);
+        state.groups.retain(|g| study || g.coordinator != STUDY);
+        for group in &mut state.groups {
+            group.members.retain(|m| grouped || *m == group.coordinator);
+        }
+        app.event(Event::Snapshot(Box::new(state)));
+        app.tick(0.1);
+    };
+    let show = |app: &mut App, study: bool| show_grouped(app, study, true);
+    // The room in hand, where the wheel is at Home as well.
+    let in_hand = |app: &App| {
+        assert_eq!(list(app).focused().map(|e| e.action.clone()), Some(Action::Room(app.room.clone())));
+        app.zone(&app.room).unwrap().name.clone()
+    };
+    // Long enough for the wheel to have come to rest, and the volume to be gone.
+    let rest = |app: &mut App| {
+        for _ in 0..80 {
+            app.tick(0.1);
+        }
+    };
+    let start = |room: &str| {
+        let mut app = App::new(Settings { room: room.into(), haptics: "off".into(), ..Default::default() }, crate::device::TEST);
+        app.skip_boot();
+        app.event(Event::Online(true));
+        show(&mut app, false);
+        app
+    };
+    let mut app = start(STUDY);
+    let other = in_hand(&app);
+    assert_ne!(other, "Study");
+    assert_eq!(app.settings.room, STUDY, "the one in its place is not remembered");
+    // Rooms are taken apart from elsewhere, so another is the first now.
+    let first = |app: &App| list(app).entries.iter().find(|e| matches!(e.action, Action::Room(_))).map(|e| e.action.clone());
+    assert_eq!(first(&app), Some(Action::Room(app.room.clone())));
+    show_grouped(&mut app, false, false);
+    assert_ne!(first(&app), Some(Action::Room(app.room.clone())));
+    assert_eq!(in_hand(&app), other);
+    show(&mut app, true);
+    assert_eq!(in_hand(&app), "Study");
+    // Whatever the keys did meanwhile in the room in its place.
+    show(&mut app, false);
+    assert_eq!(in_hand(&app), other);
+    app.take_requests();
+    keys(&mut app, &[Input::VolumeUp]);
+    assert!(!posts(&mut app).is_empty());
+    rest(&mut app);
+    // A turn there and back that stops nowhere on the way.
+    app.input(Input::WheelClockwise);
+    app.input(Input::WheelCounterclockwise);
+    rest(&mut app);
+    keys(&mut app, &[Input::Home]);
+    assert!(matches!(app.top(), Screen::Now));
+    show(&mut app, true);
+    assert_eq!(app.room, STUDY);
+
+    // A room that the wheel comes to rest on is chosen.
+    let mut app = start(STUDY);
+    keys(&mut app, &[Input::WheelClockwise]);
+    rest(&mut app);
+    let next = in_hand(&app);
+    assert_ne!(next, other);
+    show(&mut app, true);
+    assert_eq!(in_hand(&app), next);
+
+    // And so is the one in its place, once it is opened.
+    let mut app = start(STUDY);
+    keys(&mut app, &[Input::Select, Input::Back]);
+    show(&mut app, true);
+    assert_eq!(in_hand(&app), other);
+    assert_eq!(app.settings.room_name, other);
+
+    // This player's own room can be there later than the speakers.
+    let own = crate::app::LOCAL_UUID;
+    let mut app = start(own);
+    assert_ne!(app.room, own);
+    app.set_local_player();
+    show(&mut app, true);
+    in_hand(&app);
+    assert_eq!(app.room, own);
 }
 
 #[test]

@@ -360,6 +360,8 @@ pub(crate) struct Spin {
     /// The list, by its id.
     list: u64,
     pub(crate) letter: char,
+    /// Where each letter starts, as of the last detent.
+    pub(crate) starts: Vec<(char, usize)>,
     /// How long the letter has been coming in, and how long the wheel has
     /// rested.
     pub(crate) age: f32,
@@ -407,9 +409,6 @@ const SOURCE: &str = "https://github.com/Bretteroo/SonoraPocket";
 pub const PLAYER_PICTURE: u32 = 150;
 /// The focused row's picture at the left of a list.
 pub const PREVIEW_ART: u32 = 100;
-/// Seconds a source is taken to be starting, during which the same press
-/// again is not sent again.
-const PLAY_GUARD: f32 = 3.0;
 /// How long Now Playing's menu stays up untouched before the cover takes
 /// the screen again (CR300's STAGE_AFTER_MS).
 const MENU_PUT_AWAY: f32 = 8.0;
@@ -835,8 +834,6 @@ pub struct App {
     highlight: Option<(crate::color::Color, f32)>,
     /// The style the wheel rests on in a kind's list, worn before it is kept.
     tried: Option<usize>,
-    /// The last thing asked to play, and how long ago.
-    play_guard: Option<(String, f32)>,
     /// The source the search keyboard searches, the kind of thing looked for,
     /// and that kind in words; both empty for everything there is.
     search_target: Option<(Option<i64>, String, String)>,
@@ -865,8 +862,8 @@ pub struct App {
     local: Option<local_room::Local>,
     /// The last speaker in hand, through which the player's room browses.
     last_speaker: String,
-    /// The room in hand is this player's own, taken only because no
-    /// speakers were known yet: the first speakers found replace it.
+    /// The room in hand is in the place of the one that was chosen, which is
+    /// not there now.
     room_stand_in: bool,
     /// The wheel has been turned at Home since a room was last taken in hand.
     /// Until it is, it goes with the room in hand.
@@ -1076,6 +1073,9 @@ pub struct App {
     removal: Option<Result<(), String>>,
     link_code: String,
     link: Option<Link>,
+    /// The services that have refused a sign-in from here, by system and id.
+    /// That is learned when one is picked, and no service is asked before.
+    no_sign_in: HashSet<(String, i64)>,
     link_tokens: HashMap<u64, LinkStep>,
     /// The music library's settings as last read, by household; the reads
     /// awaited; when to read again; and a share being typed in.
@@ -1339,7 +1339,6 @@ impl App {
             worn_from: (usize::MAX, None),
             highlight: None,
             tried: None,
-            play_guard: None,
             search_target: None,
             search_all: false,
             all_found: Vec::new(),
@@ -1453,6 +1452,7 @@ impl App {
             services: serde_json::Value::Null,
             removing_service: String::new(),
             removal: None,
+            no_sign_in: HashSet::new(),
             link_code: String::new(),
             link: None,
             link_tokens: HashMap::new(),
@@ -2430,7 +2430,8 @@ impl App {
         let collection = list.subject.as_deref().is_some_and(|page| matches!(collection(page), "album" | "playlist"));
         // In one laid out in shelves the rows are not where the letters are
         // said to be.
-        kind_ok && !collection && list.shift == list.heads && list.total.max(list.listed().count()) > crate::letters::LONG_LIST
+        let long = || list.total > crate::letters::LONG_LIST || list.listed().nth(crate::letters::LONG_LIST).is_some();
+        kind_ok && !collection && list.shift == list.heads && long()
     }
 
     /// Ask where each letter starts in a long list just read.
@@ -2470,7 +2471,7 @@ impl App {
         // Each fades in, as CR300's do, but not one after another faster than
         // that takes: none of them would be seen.
         let age = on.filter(|spin| spin.letter == letter || spin.rest < LETTER_IN).map_or(0.0, |spin| spin.age);
-        self.spin = Some(Spin { list: list.id, letter, age, rest: 0.0 });
+        self.spin = Some(Spin { list: list.id, letter, starts, age, rest: 0.0 });
         self.dirty = true;
         true
     }
@@ -3228,7 +3229,7 @@ impl App {
             self.wifi_known = true;
             self.dirty = true;
         }
-        let wifi = self.wifi_since_waking(wifi);
+        let wifi = self.wifi_since(wifi);
         if wifi == self.wifi {
             return;
         }
@@ -4802,7 +4803,7 @@ impl App {
         if self.rest_reply(token, &result) {
             return;
         }
-        if self.local_reply(token, &result) {
+        if self.local_doubts(token, &result, failure.as_ref()) || self.local_reply(token, &result) {
             return;
         }
         if self.doom_token == Some(token) {
@@ -5701,6 +5702,9 @@ impl App {
                     self.refresh(|_| true);
                     self.scenes_due = true;
                 }
+                if online {
+                    self.local_heard_again();
+                }
                 self.dirty = true;
             }
             Event::Snapshot(state) if self.forgotten.is_some() => {
@@ -5822,23 +5826,27 @@ impl App {
         }
     }
 
-    /// Make sure the controlled room exists, falling back to the one
-    /// remembered by name, then to the first group.
+    /// The room in hand is the one chosen last. While that one is not there,
+    /// another is in its place: one of the same name, else the first, and
+    /// this player's own only while there are no speakers. Only choosing a
+    /// room changes which one was chosen, as in Sonora (`useShellSelection`),
+    /// so it is in hand again as soon as it is there: after its speaker has
+    /// started again, or when its system is found later than the other.
     fn settle_room(&mut self) {
-        let speakers = self.state.zones.iter().any(|z| z.uuid != LOCAL_UUID);
-        if self.zone(&self.room).is_some() && !(self.room_stand_in && speakers) {
+        let here = self.zone(&self.room).is_some();
+        if here && !self.room_stand_in {
             return;
         }
-        // The speaker in hand last time, else the first room; this player's
-        // own room only while there are no speakers, and only until they
-        // are found.
         let speaker = |uuid: &str| uuid != LOCAL_UUID;
-        let saved = self.zone(&self.settings.room).map(|z| z.uuid.clone()).filter(|u| speaker(u));
+        let speakers = self.state.zones.iter().any(|z| speaker(&z.uuid));
+        // The one in its place stays the same, wherever it comes in the list.
+        let same = Some(self.room.clone()).filter(|u| here && (speaker(u) || !speakers));
+        let chosen = self.zone(&self.settings.room).map(|z| z.uuid.clone());
         let by_name = self.state.zones.iter().find(|z| !self.settings.room_name.is_empty() && z.name == self.settings.room_name).map(|z| z.uuid.clone()).filter(|u| speaker(u));
         let first_speaker = self.home_groups().0.iter().map(|g| g.coordinator.clone()).find(|u| speaker(u));
-        let fallback = saved.or(by_name).or(first_speaker).or_else(|| self.state.groups.first().map(|g| g.coordinator.clone()));
-        self.room = fallback.unwrap_or_default();
-        self.room_stand_in = !speakers && self.room == LOCAL_UUID;
+        self.room_stand_in = chosen.is_none();
+        let room = chosen.or(by_name).or(same).or(first_speaker).or_else(|| self.state.groups.first().map(|g| g.coordinator.clone()));
+        self.room = room.unwrap_or_default();
     }
 
     fn sync_position(&mut self) {
@@ -6153,13 +6161,10 @@ impl App {
         if item.uri.is_empty() && item.songs.is_empty() {
             return;
         }
-        // A second press on the same row while its source is still starting
-        // is the same request, not another (Sonora's Library).
-        let key = format!("{}|{how:?}|{}|{}", self.room, item.uri, item.id);
-        if self.play_guard.as_ref().is_some_and(|(k, age)| *k == key && *age < PLAY_GUARD) {
+        let press = format!("{}|{how:?}|{}|{}", self.room, item.uri, item.id);
+        if self.is_sending(&press) {
             return;
         }
-        self.play_guard = Some((key, 0.0));
         if matches!(how, How::Now | How::Replace) {
             self.queue_edited = false;
         }
@@ -6180,7 +6185,7 @@ impl App {
         let from = if self.is_local() { format!(",\"from_zone\":{}", json_string(&self.browse_room())) } else { String::new() };
         let sent = sent.into_iter().map(|(song, extra)| sending::source_body(song, &format!("{extra}{from}"))).collect();
         let words = strings::fill(self.t(key), &[("title", &item.title)]);
-        self.send_music(sent, matches!(how, How::Now | How::Replace), words);
+        self.send_music(press, sent, matches!(how, How::Now | How::Replace), words);
     }
 
     /// The album or playlist page a song's menu was opened from, and the
@@ -6225,7 +6230,7 @@ impl App {
         }
         let start = if self.is_local() { format!(",\"start\":{}", json_string(&song.id)) } else { format!(",\"start_track\":{number}") };
         let words = strings::fill(self.t(Key::PlayingNow), &[("title", &song.title)]);
-        self.send_music(vec![sending::source_body(page, &format!(",\"replace\":true{start}"))], true, words);
+        self.send_music(String::new(), vec![sending::source_body(page, &format!(",\"replace\":true{start}"))], true, words);
     }
 
     fn toggle_member(&mut self, uuid: &str) {
@@ -7356,10 +7361,7 @@ impl App {
                     .iter()
                     .map(|s| {
                         let sid = s.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let unpairable = s.get("pairable") == Some(&serde_json::Value::Bool(false));
-                        let detail = if unpairable {
-                            t(Key::AppOnly).to_owned()
-                        } else if used.contains(&sid) {
+                        let detail = if used.contains(&sid) {
                             t(Key::AnotherAccount).to_owned()
                         } else {
                             match text(s, "auth").as_str() {
@@ -7369,8 +7371,7 @@ impl App {
                                 _ => String::new(),
                             }
                         };
-                        let mut row = if unpairable { Entry::new(text(s, "name"), Action::None) } else { Entry::opens_plain(text(s, "name"), Kind::ServiceLink(household.clone(), sid, String::new(), false)) };
-                        row.dim = unpairable;
+                        let mut row = Entry::opens_plain(text(s, "name"), Kind::ServiceLink(household.clone(), sid, String::new(), false));
                         row.art = icon(s);
                         row.initials = text(s, "initials");
                         row.detail(detail)
@@ -7488,7 +7489,13 @@ impl App {
             (LinkStep::Complete, true) => link.poll_in = LINK_POLL,
             (LinkStep::Remove, _) => {}
         }
-        if matches!(self.link.as_ref().map(|l| &l.state), Some(LinkState::Done { .. })) {
+        let service = (link.household.clone(), link.sid);
+        if let LinkState::NeedsApp = link.state {
+            let name = link.name.clone();
+            self.no_sign_in.insert(service);
+            self.local_sign_in_refused(&name);
+        } else if let LinkState::Done { .. } = link.state {
+            self.no_sign_in.remove(&service);
             // The page that asked for the sign-in has said what it had to:
             // Done leads back to where the music was chosen.
             self.stack.retain(|s| !matches!(s, Screen::List(l) if matches!(l.kind, Kind::LocalNeedsLink { .. })));
@@ -8818,7 +8825,7 @@ impl App {
         let key = sounding.as_ref().map(|(room, id)| format!("{room}|{id}")).unwrap_or_default();
         if let Some((room, id)) = sounding {
             if key != self.rang && self.shows_clock(&id) {
-                if self.room != room {
+                if self.room != room || self.room_stand_in {
                     self.set_room(room);
                 }
                 if !matches!(self.top(), Screen::Clock) {
@@ -9529,7 +9536,9 @@ impl App {
                 let Screen::List(list) = self.top() else { return };
                 if let Some(Action::Room(uuid)) = list.focused().map(|e| e.action.clone()) {
                     if self.zone(&uuid).is_some_and(|z| z.transport.is_playing) {
-                        self.set_room(uuid);
+                        if self.controlled().is_none_or(|z| z.uuid != uuid) {
+                            self.set_room(uuid);
+                        }
                         self.stack.push(Screen::Now);
                     }
                 }
@@ -10915,9 +10924,6 @@ impl App {
         }
         self.tick_link(real_dt);
         self.tick_library(real_dt);
-        if let Some((_, age)) = &mut self.play_guard {
-            *age += real_dt;
-        }
         self.ask_time(real_dt);
         self.doom_tick(real_dt);
         self.lyrics_hand += real_dt;
@@ -11161,6 +11167,9 @@ impl App {
             sooner(t);
         }
         if let Some(t) = self.reach_wake() {
+            sooner(t);
+        }
+        if let Some(t) = self.local_wake() {
             sooner(t);
         }
         if self.menu_can_go() {
