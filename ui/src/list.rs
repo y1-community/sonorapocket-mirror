@@ -3,9 +3,11 @@
 //! List screens: what each kind of list is, what its rows do, and how one
 //! is drawn.
 
+use std::borrow::Cow;
+
 use crate::color::Color;
 use crate::draw::{DrawList, Rect};
-use crate::drum::{Drum, Mark, Row, Thumb, BASELINE_SHIFT};
+use crate::drum::{Cut, Drum, Mark, Row, Thumb, BASELINE_SHIFT};
 use crate::image::{Arrival, ImageId, Images};
 use crate::model::Item;
 use crate::stand_in::StandIn;
@@ -42,11 +44,10 @@ pub enum Kind {
     Queue,
     /// What can be done with one queue track.
     QueueRow(u32),
-    /// What to do with a row of a list being edited: the list, and the
-    /// row's place in it from 1.
-    LibRow(LibList, usize),
+    /// What to do with a row of a list being edited: the page's subject.
+    LibRow(LibList),
     /// Asked before a row of a list being edited is deleted.
-    LibDelete(LibList, usize),
+    LibDelete(LibList),
     Music,
     Favorites,
     Playlists,
@@ -275,6 +276,11 @@ impl Kind {
     /// as a plain table, with no arc.
     pub fn plain(&self) -> bool {
         matches!(self, Kind::WifiStatus | Kind::AboutPlayer(_))
+    }
+
+    /// True for the songs of a Sonos playlist.
+    pub fn is_playlist(&self) -> bool {
+        matches!(self, Kind::Browse(id) if id.strip_prefix("SQ:").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))
     }
 
     /// True for pages about the player itself, which are of use with no
@@ -616,9 +622,9 @@ pub enum Action {
     QueueEdit,
     /// Edit, or Done, at the foot of a list that can be edited.
     LibEdit,
-    /// Rename, delete, remove or move a row of a list being edited: the
-    /// list, the row's place from 1, and what to do.
-    LibDo(LibList, usize, LibDo),
+    /// Rename, delete, remove, or move the row of a list being edited that
+    /// the page is about: the list, and what to do.
+    LibDo(LibList, LibDo),
     /// Lock the controller.
     Lock,
     /// Ask for a postcode for local radio.
@@ -745,7 +751,7 @@ impl Action {
             | Action::AccountSignOut => Tells::Speakers,
 
             Action::SceneQuietEnd(end) => if *end { Tells::Speakers } else { Tells::Nobody },
-            Action::LibDo(_, _, what) => match what {
+            Action::LibDo(_, what) => match what {
                 LibDo::Remove | LibDo::Up | LibDo::Down => Tells::Speakers,
                 // A keyboard, or a question, comes first.
                 LibDo::Rename | LibDo::Delete => Tells::Nobody,
@@ -857,8 +863,9 @@ pub struct Entry {
     pub detail: String,
     pub value: String,
     pub mark: Mark,
-    /// A backend path for the row's picture, or empty.
+    /// A backend path for the row's picture, or empty; and how it is cut.
     pub art: String,
+    pub cut: Cut,
     pub action: Action,
     pub dim: bool,
     /// A style's chip before the title: its index.
@@ -921,7 +928,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn new(title: impl Into<String>, action: Action) -> Entry {
-        Entry { title: title.into(), detail: String::new(), value: String::new(), mark: Mark::None, art: String::new(), action, dim: false, chip: None, picture: None, stencil: None, glyph: None, bare: false, stand: None, glyph_lit: false, lit: false, go: false, bar: None, held: false, trail_picture: None, initials: String::new(), parts: Vec::new(), endless: false, note: String::new(), note_glyph: false, head: false, hole: false, old: false, say: String::new(), waits: false }
+        Entry { title: title.into(), detail: String::new(), value: String::new(), mark: Mark::None, art: String::new(), cut: Cut::Cover, action, dim: false, chip: None, picture: None, stencil: None, glyph: None, bare: false, stand: None, glyph_lit: false, lit: false, go: false, bar: None, held: false, trail_picture: None, initials: String::new(), parts: Vec::new(), endless: false, note: String::new(), note_glyph: false, head: false, hole: false, old: false, say: String::new(), waits: false }
     }
 
     /// What is waited for, until it comes.
@@ -982,6 +989,17 @@ impl Entry {
             (Arrival::Failed, Some(_)) => Some(Thumb::Stand(StandIn::Disc)),
             (Arrival::Failed, None) => None,
         }
+    }
+
+    /// How what is there is cut.
+    pub fn cut(&self) -> Cut {
+        if self.picture.is_some() { Cut::Whole } else { self.cut }
+    }
+
+    /// The row with its service's logo, if that has one.
+    pub fn logo(mut self, art: String) -> Entry {
+        (self.art, self.cut) = (art, Cut::Logo);
+        self
     }
 
     /// The row with what stands in for the picture it lacks.
@@ -1196,6 +1214,8 @@ pub struct ListScreen {
     /// Where the next page starts, if there is one.
     pub next: Option<usize>,
     pub fetching: bool,
+    /// What it lists has changed since it was asked for.
+    pub stale: bool,
     /// Where the page last asked for starts.
     pub reading: usize,
     /// Rows of the list's own, before those of what it lists: Search, or
@@ -1217,6 +1237,8 @@ pub struct ListScreen {
     pub waited: f32,
     /// The item an item menu is about.
     pub subject: Option<Box<Item>>,
+    /// On a page of choices, the row they are for, as `for_choices` made it.
+    pub opener: Option<Box<Entry>>,
     /// What a page of Info & Options is about, and what has been heard of it.
     pub info: Option<Box<crate::info::Info>>,
     /// On a page of words alone: the first line shown, and from the last
@@ -1232,11 +1254,16 @@ pub struct ListScreen {
     /// How many of the drawing's commands are its heading's, which come
     /// first.
     pub heading: std::cell::Cell<usize>,
+    /// What `letter_starts` found, until more of the list is here.
+    pub(crate) starts: std::cell::OnceCell<Vec<(char, usize)>>,
     /// Where each letter starts, as the backend gave it.
     pub letters: Vec<(char, usize)>,
     /// The letter last gone to, if its rows had not been read then, until the
     /// wheel leaves it.
     pub sought: Option<char>,
+    /// The row at the list's foot (Edit, Save Queue) the wheel was on as the
+    /// list was read again, until that is back or the wheel is turned.
+    pub foot: Option<Action>,
 }
 
 pub const STATUS_H: f32 = 28.0;
@@ -1254,6 +1281,7 @@ impl ListScreen {
             loading: false,
             next: None,
             fetching: false,
+            stale: false,
             reading: 0,
             heads: 0,
             shift: 0,
@@ -1263,6 +1291,7 @@ impl ListScreen {
             failed: false,
             waited: -1.0,
             subject: None,
+            opener: None,
             info: None,
             scroll: 0,
             lines: std::cell::Cell::new((0, 0)),
@@ -1270,18 +1299,65 @@ impl ListScreen {
             prose_drop: std::cell::Cell::new(0.0),
             heading: std::cell::Cell::new(0),
             letters: Vec::new(),
+            starts: Default::default(),
             sought: None,
+            foot: None,
         }
     }
 
-    /// What the picture at the left is of, where the row on the line has none
-    /// of its own: the item a menu is about, or a numbered song's album.
-    pub fn about(&self) -> Option<&Item> {
+    /// What the left of the page shows: the row on the line, or the one that
+    /// choices are for, whichever of them the wheel is on. A song with its
+    /// number at its head has its album's cover there.
+    pub fn at_left(&self) -> Option<Cow<'_, Entry>> {
+        if let Some(opener) = self.opener.as_deref() {
+            return Some(Cow::Borrowed(opener));
+        }
+        let row = self.focused().filter(|e| !e.head && !e.hole && !e.waits)?;
+        Some(match self.subject.as_deref() {
+            Some(album) if matches!(row.stand, Some(StandIn::Number(_))) => {
+                Cow::Owned(Entry { art: album.art.clone(), ..Entry::new(row.title.clone(), Action::None).stand(StandIn::Disc) })
+            }
+            _ => self.pictured(row),
+        })
+    }
+
+    /// A row with the picture it has on this page. A song that can't be played
+    /// has CR300's sign in place of one, but not while its playlist is being
+    /// edited, where it can be taken out like any other (EditRows).
+    pub fn pictured<'a>(&self, row: &'a Entry) -> Cow<'a, Entry> {
+        match self.edited(row) {
+            Some(song) if matches!(row.stand, Some(StandIn::Barred(_))) => Cow::Owned(Entry { art: song.art.clone(), ..row.clone().stand(StandIn::of(song)) }),
+            _ => Cow::Borrowed(row),
+        }
+    }
+
+    /// What the left goes on showing while the choices for the row on the line
+    /// are in front (CR300's openerRow). Its name is their heading, and is not
+    /// said again; who a numbered song is by, or a whole album, is said only
+    /// there.
+    pub fn for_choices(&self) -> Option<Box<Entry>> {
         let row = self.focused()?;
-        let listing = matches!(self.kind, Kind::Browse(_) | Kind::Service { .. });
-        let own = !row.art.is_empty() || row.picture.is_some() || row.stand.is_some();
-        let song = matches!(row.stand, Some(StandIn::Number(_)));
-        self.subject.as_deref().filter(|_| song || !(own || listing))
+        let under = match (&row.action, row.stand) {
+            (Action::Item(song, _), Some(StandIn::Number(_))) => song.artist.as_str(),
+            (Action::Whole, _) => self.subject.as_deref()?.artist.as_str(),
+            _ => self.says(row).1,
+        };
+        let detail = under.to_owned();
+        Some(Box::new(Entry { title: String::new(), detail, ..self.at_left()?.into_owned() }))
+    }
+
+    /// The song of a row, in a playlist that is being edited.
+    fn edited<'a>(&self, row: &'a Entry) -> Option<&'a Item> {
+        match &row.action {
+            Action::Item(song, _) if self.plain.is_some() && self.kind.is_playlist() => Some(song),
+            _ => None,
+        }
+    }
+
+    /// What a row says: its title, and what is under it. That is the artist
+    /// alone for a song of a playlist being edited (CR300's EditRows).
+    pub fn says<'a>(&self, row: &'a Entry) -> (&'a str, &'a str) {
+        self.edited(row).map_or((&row.title, &row.detail), |song| (&song.title, &song.artist))
     }
 
     /// Which of what is listed the wheel is on, and how many there are.
@@ -1324,8 +1400,17 @@ impl ListScreen {
         !self.kind.fetched() && self.entries.iter().any(such)
     }
 
-    /// Where each letter starts: the backend's places, or the rows'.
-    pub fn letter_starts(&self) -> Vec<(char, usize)> {
+    /// Where each letter starts: the backend's places, or the rows'. A list
+    /// may have thousands of rows, and this is asked at each detent of a
+    /// spin, so it is worked out once for what has come of the list: whatever
+    /// changes the rows lets go of `starts`.
+    pub fn letter_starts(&self) -> &[(char, usize)] {
+        let starts = self.starts.get_or_init(|| self.find_starts());
+        debug_assert_eq!(*starts, self.find_starts(), "the rows have changed since the letters were looked for");
+        starts
+    }
+
+    fn find_starts(&self) -> Vec<(char, usize)> {
         let given: Vec<(char, usize)> = self.letters.iter().map(|(letter, at)| (*letter, at + self.heads)).collect();
         let rows: Vec<(usize, &str)> = if given.is_empty() {
             self.listed().filter(|(_, e)| !e.hole).map(|(i, e)| (i, e.title.as_str())).collect()
@@ -1346,8 +1431,9 @@ impl ListScreen {
         if self.fetching {
             return None;
         }
-        let f = self.drum.focus();
         let len = self.entries.len();
+        // For a row at the foot, it is read to its end.
+        let f = if self.foot.is_some() { len.saturating_sub(1) } else { self.drum.focus() };
         let lo = f.saturating_sub(ahead);
         let hi = (f + ahead).min(len);
         let near = (lo..hi).filter(|i| self.entries[*i].hole || self.entries[*i].old).min_by_key(|i| i.abs_diff(f));
@@ -1380,9 +1466,37 @@ impl ListScreen {
 
     /// Replace the rows, keeping the focus on the same row number.
     pub fn set_entries(&mut self, entries: Vec<Entry>) {
+        self.starts.take();
         self.entries = entries;
         self.drum.clamp(self.entries.len());
         self.off_heads(1);
+    }
+
+    /// Note which row at the foot the wheel is on, before the rows are
+    /// replaced by those read again from the list's start. The foot is not
+    /// among these: `to_foot` puts the wheel back on it.
+    pub fn leave_foot(&mut self) {
+        let foot = |e: &&Entry| matches!(e.action, Action::LibEdit | Action::QueueEdit | Action::SaveQueue | Action::Open(Kind::ConfirmClear, _));
+        if let Some(row) = self.focused().filter(foot) {
+            self.foot = Some(row.action.clone());
+        }
+    }
+
+    /// Go to a row at the foot, or to the last there is until the list has
+    /// been read that far.
+    pub fn go_to_foot(&mut self, foot: Action) {
+        self.jump(self.entries.len().saturating_sub(1));
+        self.foot = Some(foot);
+        self.to_foot();
+    }
+
+    /// Put the wheel back on the row at the foot it was on, if that is there
+    /// again.
+    pub fn to_foot(&mut self) {
+        if let Some(foot) = self.foot.take() {
+            self.put_on(&foot);
+            self.foot = Some(foot).filter(|foot| self.focused().is_none_or(|e| e.action != *foot));
+        }
     }
 
     /// Replace the rows by the same page's, made again as what they show has
@@ -1394,6 +1508,47 @@ impl ListScreen {
             self.drum.shift(now as i32 - at as i32);
         }
         self.set_entries(entries);
+    }
+
+    /// Take a row out. The wheel stays on its row, or as far down the page
+    /// where that is the one.
+    pub fn take_row(&mut self, row: usize) -> Entry {
+        self.starts.take();
+        let taken = self.entries.remove(row);
+        self.total = self.total.saturating_sub(1);
+        if row < self.drum.focus() {
+            self.drum.shift(-1);
+        }
+        self.drum.clamp(self.entries.len());
+        self.off_heads(1);
+        taken
+    }
+
+    /// Put a row in. The wheel stays on its row.
+    pub fn put_row(&mut self, row: usize, entry: Entry) {
+        self.starts.take();
+        self.entries.insert(row, entry);
+        self.total += 1;
+        if row <= self.drum.focus() {
+            self.drum.shift(1);
+        }
+        self.drum.clamp(self.entries.len());
+    }
+
+    /// Put a row in another place. The wheel stays on its row, wherever that
+    /// is then.
+    pub fn move_row(&mut self, from: usize, to: usize) {
+        self.starts.take();
+        let row = self.entries.remove(from);
+        self.entries.insert(to, row);
+        let at = self.drum.focus();
+        let now = match at {
+            _ if at == from => to,
+            _ if from < at && at <= to => at - 1,
+            _ if to <= at && at < from => at + 1,
+            _ => at,
+        };
+        self.drum.shift(now as i32 - at as i32);
     }
 
     /// Put the wheel on the row that does this, if there is one.
@@ -1408,7 +1563,7 @@ impl ListScreen {
     pub fn turn(&mut self, steps: i32) -> bool {
         let before = self.drum.focus();
         let len = self.entries.len();
-        self.sought = None;
+        (self.sought, self.foot) = (None, None);
         self.drum.turn(steps, len);
         self.off_heads(if steps < 0 { -1 } else { 1 });
         self.drum.focus() != before
@@ -1417,7 +1572,7 @@ impl ListScreen {
     /// Put the focus on a row, the turn shown, off any heading.
     pub fn glide(&mut self, at: usize) {
         let len = self.entries.len();
-        self.sought = None;
+        (self.sought, self.foot) = (None, None);
         self.drum.glide(at, len);
         self.off_heads(1);
     }
@@ -1425,7 +1580,7 @@ impl ListScreen {
     /// Put the focus on a row at once, off any heading.
     pub fn jump(&mut self, at: usize) {
         // Before its rows arrive a list may be put where they will be.
-        self.sought = None;
+        (self.sought, self.foot) = (None, None);
         self.drum.jump(at);
         self.off_heads(1);
     }
@@ -1546,18 +1701,21 @@ impl ListScreen {
         let entries = if self.loading && self.entries.is_empty() && self.message.is_empty() { std::slice::from_ref(&wait) } else { &self.entries };
         let row = |i: usize| {
             let e = &entries[i];
-            let thumb = e.thumb(images, &art);
+            let pictured = self.pictured(e);
+            let thumb = pictured.thumb(images, &art);
             // What stands at a row's head where it has no picture, or one
             // that would not come.
             let bare = thumb.is_none();
+            let (title, detail) = self.says(e);
             Row {
-                title: &e.title,
-                detail: &e.detail,
+                title,
+                detail,
                 // A row with a value shows the value alone; Now Playing's
                 // rows and the Music menu's show no chevron (CR300).
                 mark: if e.mark == Mark::Opens && (!e.value.is_empty() || matches!(self.kind, Kind::NowMenu | Kind::Music)) { Mark::None } else { e.mark },
                 value: &e.value,
                 thumb,
+                cut: pictured.cut(),
                 glyph: e.glyph.filter(|_| bare),
                 stencil: e.stencil,
                 glyph_lit: e.glyph_lit,
@@ -1570,7 +1728,8 @@ impl ListScreen {
                 endless: e.endless,
                 note: &e.note,
                 note_glyph: e.note_glyph,
-                dim: e.dim,
+                // Any song can be taken out, or moved.
+                dim: e.dim && self.edited(e).is_none(),
                 chip: e.chip,
                 head: e.head,
                 carry: self.kind == Kind::Lyrics,

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::drum::{bars_due, Mark};
+use crate::drum::{bars_due, Cut, Mark};
 use crate::entry::{EntryScreen, Outcome, Purpose};
 use crate::model::{parse_time, Found};
 use crate::wifi::{self, Security, Wifi};
@@ -360,8 +360,6 @@ pub(crate) struct Spin {
     /// The list, by its id.
     list: u64,
     pub(crate) letter: char,
-    /// Where each letter starts, as of the last detent.
-    pub(crate) starts: Vec<(char, usize)>,
     /// How long the letter has been coming in, and how long the wheel has
     /// rested.
     pub(crate) age: f32,
@@ -470,6 +468,7 @@ mod local_room;
 mod offer;
 mod outputs;
 mod pictures;
+mod playlist_edit;
 mod reach;
 mod rest;
 pub use local_room::{LocalMemory, LocalOut, LocalRow, LOCAL_UUID};
@@ -955,14 +954,14 @@ pub struct App {
     queue_edited: bool,
     /// The Play from Here waiting on that question.
     replace_ask: Option<Action>,
-    /// The list being edited (CR300's Edit at a list's foot), and its rows'
-    /// items by place; and the row being renamed.
+    /// The list being edited (CR300's Edit at a list's foot), and the row
+    /// being renamed.
     lib_edit: Option<Kind>,
-    lib_items: Vec<Item>,
     lib_naming: Option<(LibList, Item)>,
-    lib_token: Option<u64>,
-    /// What to say once the change sent with `lib_token` is done.
-    lib_said: String,
+    /// The changes to such lists the speakers have been told of, and what to
+    /// say once each is made; those to a playlist's songs apart.
+    lib_sent: HashMap<u64, String>,
+    changes: playlist_edit::Changes,
     /// The songs of the queue as read, by their place in it.
     queue_items: std::collections::BTreeMap<u32, Item>,
     /// The song after the one playing, as read from the queue: the room,
@@ -1397,10 +1396,9 @@ impl App {
             queue_edited: false,
             replace_ask: None,
             lib_edit: None,
-            lib_items: Vec::new(),
             lib_naming: None,
-            lib_token: None,
-            lib_said: String::new(),
+            lib_sent: HashMap::new(),
+            changes: Default::default(),
             queue_items: Default::default(),
             locked: false,
             clock_chip: 0,
@@ -1747,7 +1745,7 @@ impl App {
         // Less time for the picture while the list glides, so its frames come on time.
         let budget = if self.gliding() { MOTION_BUDGET_GLIDING_MS } else { MOTION_BUDGET_MS };
         let ground = self.style().ground_bottom.hex();
-        let depth = self.stack.len();
+        let depth = self.page_depth();
         let images = &self.images;
         let Some(engine) = &mut self.motion else { return draw };
         engine.subject(cover.and_then(|id| images.get(id).map(|image| (id, image))), &album, &room);
@@ -2465,13 +2463,13 @@ impl App {
             return false;
         }
         let letter = match on {
-            Some(spin) => crate::letters::step(&starts, spin.letter, way),
-            None => crate::letters::letter_at(&starts, list.drum.focus()),
+            Some(spin) => crate::letters::step(starts, spin.letter, way),
+            None => crate::letters::letter_at(starts, list.drum.focus()),
         };
         // Each fades in, as CR300's do, but not one after another faster than
         // that takes: none of them would be seen.
         let age = on.filter(|spin| spin.letter == letter || spin.rest < LETTER_IN).map_or(0.0, |spin| spin.age);
-        self.spin = Some(Spin { list: list.id, letter, starts, age, rest: 0.0 });
+        self.spin = Some(Spin { list: list.id, letter, age, rest: 0.0 });
         self.dirty = true;
         true
     }
@@ -2493,7 +2491,7 @@ impl App {
     /// its place, the rows before it held empty until read.
     pub(crate) fn go_to_letter(&mut self, letter: char) {
         let Some(Screen::List(list)) = self.stack.last_mut() else { return };
-        let Some(target) = crate::letters::place_of(&list.letter_starts(), letter) else { return };
+        let Some(target) = crate::letters::place_of(list.letter_starts(), letter) else { return };
         if target >= list.entries.len() || list.entries[target].hole {
             let rows = (list.total + list.heads).max(target + 1);
             while list.entries.len() < rows {
@@ -4088,22 +4086,23 @@ impl App {
             | Kind::AlarmUseMusic
             | Kind::AlarmDelete
             | Kind::AlarmLeave => self.alarm_entries(&list.kind),
-            Kind::LibRow(which, at) => {
-                let (which, at) = (which.clone(), *at);
-                let count = self.lib_items.len();
-                let act = |what| Action::LibDo(which.clone(), at, what);
-                match &which {
+            Kind::LibRow(which) => {
+                let act = |what| Action::LibDo(which.clone(), what);
+                match which {
                     LibList::Favorites => vec![Entry::new(t(Key::RenameFavorite), act(LibDo::Rename)), Entry::new(t(Key::DeleteFavorite), act(LibDo::Delete))],
                     LibList::Playlists => vec![Entry::new(t(Key::Rename), act(LibDo::Rename)), Entry::new(t(Key::DeleteAction), act(LibDo::Delete))],
                     LibList::Radio => vec![Entry::new(t(Key::DeleteAction), act(LibDo::Delete))],
-                    LibList::Playlist(_) => vec![
-                        Entry::new(t(Key::PlaylistRemoveSong), act(LibDo::Remove)),
-                        Entry { dim: at <= 1, ..Entry::new(t(Key::MoveUp), act(LibDo::Up)) },
-                        Entry { dim: at >= count, ..Entry::new(t(Key::MoveDown), act(LibDo::Down)) },
-                    ],
+                    LibList::Playlist(id) => {
+                        let (at, songs) = list.subject.as_deref().and_then(|song| self.place_in_playlist(id, song)).unwrap_or_default();
+                        vec![
+                            Entry::new(t(Key::PlaylistRemoveSong), act(LibDo::Remove)),
+                            Entry { dim: at <= 1, ..Entry::new(t(Key::MoveUp), act(LibDo::Up)) },
+                            Entry { dim: at >= songs, ..Entry::new(t(Key::MoveDown), act(LibDo::Down)) },
+                        ]
+                    }
                 }
             }
-            Kind::LibDelete(which, at) => vec![Entry::new(t(Key::DeleteAction), Action::LibDo(which.clone(), *at, LibDo::Remove)), Entry::new(t(Key::Cancel), Action::Cancel)],
+            Kind::LibDelete(which) => vec![Entry::new(t(Key::DeleteAction), Action::LibDo(which.clone(), LibDo::Remove)), Entry::new(t(Key::Cancel), Action::Cancel)],
             Kind::ConfirmClear => vec![Entry::new(t(Key::ClearAction), Action::ClearQueue), Entry::new(t(Key::Cancel), Action::Cancel)],
             Kind::ConfirmStop => vec![Entry::new(t(Key::NoRoomsYes), Action::StopRoom), Entry::new(t(Key::No), Action::Cancel)],
             Kind::QueueEdited => match &self.replace_ask {
@@ -4646,7 +4645,9 @@ impl App {
                 rows.extend(self.queue_tail_rows());
             }
             (list.loading, list.fetching) = (false, false);
+            list.leave_foot();
             list.set_entries(rows);
+            list.to_foot();
             return;
         }
         // A shelf of a service's home: its rows came with the home.
@@ -4719,8 +4720,8 @@ impl App {
         let unavailable = favorite && item.available == Some(false);
         let restricted = !favorite && !item.is_container && item.can_play == Some(false);
         let (title, detail) = match number {
-            // A queue row says the artist and the album.
-            Some(_) => (item.title.clone(), [item.artist.as_str(), item.album.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" \u{b7} ")),
+            // A queue row says the artist, or the album of a song with none.
+            Some(_) => (item.title.clone(), if item.artist.is_empty() { item.album.clone() } else { item.artist.clone() }),
             None => self.row_lines(&item),
         };
         // Marked as opening only where a press opens it (Sonora's ItemRow).
@@ -4734,6 +4735,10 @@ impl App {
             entry.art.clear();
             let mark = if restricted { "Prohibit" } else { "Warning" };
             entry.stand = crate::row_glyph::find(mark, crate::row_glyph::MENU).map(StandIn::Barred);
+        }
+        // An artist's picture is a circle, as services themselves show them.
+        if item.item_type == "artist" && !entry.art.is_empty() {
+            entry.cut = Cut::Round;
         }
         match number {
             // A queue row: its number is its place in the queue.
@@ -4902,17 +4907,14 @@ impl App {
             self.dirty = true;
             return;
         }
-        if self.lib_token == Some(token) {
-            self.lib_token = None;
-            let said = std::mem::take(&mut self.lib_said);
-            if result.is_err() {
-                self.show_toast(self.t(Key::ActionFailed).to_owned());
-            } else {
-                self.show_toast(said);
+        if let Some(said) = self.lib_sent.remove(&token) {
+            match result {
+                Ok(_) => self.show_toast(said),
+                Err(_) => self.change_refused(failure),
             }
-            let edited = self.lib_edit.clone();
-            return self.refresh(|k| Some(k) == edited.as_ref() || lib_list(k).is_some());
+            return self.refresh(|k| lib_list(k).is_some());
         }
+        let Some(result) = self.playlist_reply(token, result, &failure) else { return };
         if let Some(list_id) = self.letter_tokens.remove(&token) {
             let letters: Vec<(char, usize)> = result
                 .ok()
@@ -4924,6 +4926,7 @@ impl App {
                 .collect();
             if let Some(Screen::List(list)) = self.stack.iter_mut().find(|s| matches!(s, Screen::List(l) if l.id == list_id)) {
                 list.letters = letters;
+                list.starts.take();
             }
             return;
         }
@@ -5120,6 +5123,15 @@ impl App {
         }
         let Some((screen, fetch)) = self.pending.remove(&token) else { return };
         let Some(at) = self.stack.iter().position(|s| matches!(s, Screen::List(l) if l.id == screen)) else { return };
+        self.page_came(at, fetch, result);
+        if matches!(self.stack.get(at), Some(Screen::List(l)) if l.stale && !l.fetching) {
+            self.read_from_start(at);
+        }
+    }
+
+    /// A page of the list in this place on the stack is here, or can't be had.
+    fn page_came(&mut self, at: usize, fetch: Fetch, result: Result<String, String>) {
+        let Screen::List(ListScreen { id: screen, .. }) = self.stack[at] else { return };
         let (kind, account, had, shift, subject) = match &self.stack[at] {
             Screen::List(l) => (l.kind.clone(), l.account.clone(), l.entries.len(), l.shift, l.subject.as_ref().map(|i| (i.display_type.clone(), i.item_type.clone())).unwrap_or_default()),
             _ => return,
@@ -5415,6 +5427,7 @@ impl App {
         list.loading = false;
         list.fetching = false;
         list.next = next;
+        list.starts.take();
         let before = std::mem::replace(&mut list.total, total);
         if let Some(start) = splice {
             if list.entries.is_empty() {
@@ -5441,6 +5454,7 @@ impl App {
             // Read again from its start, as after a sleep, a list keeps the
             // rows past its first page: the wheel may be among them.
             let shift = heads + more;
+            list.leave_foot();
             if next.is_some() && list.shift == shift {
                 let kept = std::mem::take(&mut list.entries).into_iter().take(shift + before.min(total)).skip(entries.len());
                 entries.extend(kept.map(|e| Entry { old: !e.hole, ..e }));
@@ -5448,15 +5462,21 @@ impl App {
             }
             (list.message, list.failed) = (message, failed);
             (list.heads, list.shift) = (heads, shift);
-            list.set_entries(entries);
+            match kind {
+                // Each row names what it is for: the wheel goes with its own.
+                Kind::Alarms | Kind::Scenes | Kind::MyServices(_) | Kind::AvailableServices(_) => list.renew(entries),
+                _ => list.set_entries(entries),
+            }
         }
         if first_page {
+            self.changes.is_read(screen);
             self.ask_letters(at);
         }
-        // Gone to a letter not read yet, or among rows to be read again: read
-        // on from where the wheel is, as long as there is something there.
+        // Gone to a letter not read yet, among rows to be read again, or on
+        // the foot of a list that is longer now: read on from where the wheel
+        // is, as long as there is something there.
         if let Some(Screen::List(list)) = self.stack.get(at) {
-            if (read > 0 || had == 0) && list.focused().is_some_and(|e| e.hole || e.old) {
+            if (read > 0 || had == 0) && (list.foot.is_some() || list.focused().is_some_and(|e| e.hole || e.old)) {
                 if let Some(start) = list.want_page(PAGE, PAGE_AHEAD) {
                     let Screen::List(mut list) = std::mem::replace(&mut self.stack[at], Screen::Now) else { unreachable!() };
                     self.fetch(&mut list, start);
@@ -5467,7 +5487,8 @@ impl App {
         if kind == Kind::Queue {
             self.queue_tail();
         }
-        if lib_list(&kind).is_some() {
+        // Music for an alarm is only picked from (CR300's picker has no Edit).
+        if lib_list(&kind).is_some() && !self.picking_alarm_music() {
             self.lib_tail(&kind);
         }
         // Home's row and mark for the scenes, and the menus made from
@@ -5524,17 +5545,19 @@ impl App {
                 list.entries.extend(rows.iter().cloned());
             }
             list.drum.clamp(list.entries.len());
+            list.to_foot();
         }
         self.dirty = true;
     }
 
-    /// Do what was chosen for a row of a list being edited.
-    fn lib_do(&mut self, which: LibList, at: usize, what: LibDo) {
-        let Some(item) = self.lib_items.get(at.wrapping_sub(1)).cloned() else { return };
-        let zone = self.browse_room();
+    /// Do what was chosen for a row of a list being edited, which the page in
+    /// front is about.
+    fn lib_do(&mut self, which: LibList, what: LibDo) {
+        let Screen::List(ListScreen { subject: Some(item), .. }) = self.top() else { return };
+        let item = (**item).clone();
+        self.pop();
         match what {
             LibDo::Rename => {
-                self.pop();
                 let (title, label) = if which == LibList::Favorites { (Key::RenameFavoriteTitle, Key::RenameFavoriteBody) } else { (Key::RenamePlaylistTitle, Key::RenamePlaylistBody) };
                 let mut entry = EntryScreen::new(self.t(title).to_owned(), self.t(label).to_owned(), self.t(Key::Ok), self.t(Key::Space), 100);
                 entry.text = item.title.clone();
@@ -5543,64 +5566,78 @@ impl App {
                 self.stack.push(Screen::Entry(entry));
             }
             LibDo::Delete => {
-                self.pop();
                 let title = strings::fill(self.t(Key::DeleteAsk), &[("name", &item.title)]);
-                self.push(Kind::LibDelete(which, at), title, Some(Box::new(item)));
+                self.push(Kind::LibDelete(which), title, Some(Box::new(item)));
             }
             LibDo::Remove | LibDo::Up | LibDo::Down => {
-                let (route, body) = match (&which, what) {
-                    (LibList::Favorites, _) => ("/api/favorites/remove", serde_json::json!({ "zone": zone, "id": item.id })),
-                    (LibList::Playlists, _) => ("/api/playlists/remove", serde_json::json!({ "zone": zone, "id": item.id })),
-                    (LibList::Radio, _) => ("/api/radio/remove", serde_json::json!({ "zone": zone, "id": item.id })),
-                    (LibList::Playlist(id), LibDo::Remove) => ("/api/playlists/remove-track", serde_json::json!({ "zone": zone, "id": id, "index": at })),
-                    (LibList::Playlist(id), LibDo::Up) if at > 1 => ("/api/playlists/move-track", serde_json::json!({ "zone": zone, "id": id, "index": at, "to": at - 1 })),
-                    (LibList::Playlist(id), LibDo::Down) if at < self.lib_items.len() => ("/api/playlists/move-track", serde_json::json!({ "zone": zone, "id": id, "index": at, "to": at + 1 })),
-                    _ => return,
+                let (path, said) = match which {
+                    LibList::Playlist(id) => return self.change_playlist(&id, &item, what),
+                    LibList::Favorites => ("/api/favorites/remove", Some(Key::FavoriteRemoved)),
+                    LibList::Playlists => ("/api/playlists/remove", Some(Key::PlaylistDeleted)),
+                    LibList::Radio => ("/api/radio/remove", None),
                 };
-                let said = match (&which, what) {
-                    (LibList::Favorites, LibDo::Remove) => Some(Key::FavoriteRemoved),
-                    (LibList::Playlists, LibDo::Remove) => Some(Key::PlaylistDeleted),
-                    (LibList::Playlist(_), LibDo::Remove) => Some(Key::PlaylistSongRemoved),
-                    _ => None,
-                };
-                self.lib_said = said.map(|k| strings::fill(self.t(k), &[("title", &item.title)])).unwrap_or_default();
-                self.pop();
-                let token = self.next_id;
-                self.next_id += 1;
-                self.lib_token = Some(token);
-                self.requests.push(Request::PostFor { token, path: route.to_owned(), body: body.to_string() });
+                let said = said.map(|k| strings::fill(self.t(k), &[("title", &item.title)])).unwrap_or_default();
+                let body = serde_json::json!({ "zone": self.browse_room(), "id": item.id }).to_string();
+                self.lib_send(path, body, said);
             }
         }
     }
 
-    /// A rename was sent: back to the list, which is read again once the
-    /// speakers have it.
-    fn lib_changed(&mut self) {
-        self.lib_said.clear();
+    /// Tell the speakers of a change to one of these lists, which is read
+    /// again once it is made; `said` is said then.
+    fn lib_send(&mut self, path: &str, body: String, said: String) {
         let token = self.next_id;
         self.next_id += 1;
-        self.lib_token = Some(token);
-        if let Some(Request::Post { path, body }) = self.requests.pop() {
-            self.requests.push(Request::PostFor { token, path, body });
+        self.lib_sent.insert(token, said);
+        self.requests.push(Request::PostFor { token, path: path.to_owned(), body });
+    }
+
+    /// How far in the page in front is. A list that is being edited is a page
+    /// further in than the list.
+    pub(crate) fn page_depth(&self) -> usize {
+        self.stack.len() + self.stack.iter().filter(|s| matches!(s, Screen::List(l) if l.plain.is_some())).count()
+    }
+
+    /// Begin to edit the list in front, or end it. Edit stands at its foot:
+    /// what that opens begins at the first row, and leaving it goes back to
+    /// Edit.
+    fn lib_edit_turn(&mut self) {
+        let Screen::List(list) = self.top() else { return };
+        let kind = list.kind.clone();
+        let begins = self.lib_edit.as_ref() != Some(&kind);
+        self.lib_edit = begins.then(|| kind.clone());
+        self.lib_tail(&kind);
+        match self.stack.last_mut() {
+            Some(Screen::List(list)) if begins => list.jump(0),
+            Some(Screen::List(list)) => list.go_to_foot(Action::LibEdit),
+            _ => {}
         }
+        self.read_on();
     }
 
     /// The foot of a list that can be edited: a hairline, then Edit, or
-    /// Done while it is being edited. Its items are kept by place.
+    /// Done while it is being edited.
+    fn lib_tail_rows(&self, editing: bool) -> [Entry; 2] {
+        let (word, lead) = if editing { (Key::Done, "Check") } else { (Key::EditRow, "Edit") };
+        [Entry::head(""), Entry::new(self.t(word), Action::LibEdit).lead(lead)]
+    }
+
+    /// Give a list that can be edited its foot, and the heading it has while
+    /// it is being edited.
     fn lib_tail(&mut self, kind: &Kind) {
         let editing = self.lib_edit.as_ref() == Some(kind);
-        let word = self.t(if editing { Key::Done } else { Key::EditRow }).to_owned();
+        let foot = self.lib_tail_rows(editing);
         let heading = self.t(Key::EditTitle).to_owned();
         let whole = self.stack.iter().find_map(|s| match s {
             Screen::List(l) if l.kind == *kind => self.whole_row(l.subject.as_deref()?, l.total),
             _ => None,
         });
-        let mut items = Vec::new();
         for screen in &mut self.stack {
             let Screen::List(list) = screen else { continue };
             if list.kind != *kind {
                 continue;
             }
+            list.starts.take();
             // While it is edited its heading says so, and there is no row
             // for the whole of it.
             match (editing, list.plain.take()) {
@@ -5626,15 +5663,11 @@ impl App {
                 (false, None) => {}
             }
             list.entries.retain(|e| !e.head && e.action != Action::LibEdit);
-            items = list.entries.iter().filter_map(|e| match &e.action { Action::Item(item, _) => Some((**item).clone()), _ => None }).collect();
-            if list.next.is_none() && !items.is_empty() {
-                list.entries.push(Entry::head(""));
-                list.entries.push(Entry::new(word.clone(), Action::LibEdit).lead(if editing { "Check" } else { "Edit" }));
+            if list.next.is_none() && list.entries.iter().any(|e| matches!(e.action, Action::Item(..))) {
+                list.entries.extend(foot.iter().cloned());
             }
             list.drum.clamp(list.entries.len());
-        }
-        if editing {
-            self.lib_items = items;
+            list.to_foot();
         }
         self.dirty = true;
     }
@@ -5662,17 +5695,28 @@ impl App {
         }
     }
 
+    /// Read a list again from its start. One that is being read may come as it
+    /// was before what has changed: it is read again after that.
+    fn read_from_start(&mut self, at: usize) {
+        let Screen::List(list) = &mut self.stack[at] else { return };
+        if list.fetching {
+            list.stale = lib_list(&list.kind).is_some() || matches!(list.kind, Kind::Queue | Kind::Alarms | Kind::Scenes);
+            return;
+        }
+        let Screen::List(mut list) = std::mem::replace(&mut self.stack[at], Screen::Now) else { unreachable!() };
+        (list.next, list.stale) = (None, false);
+        self.fetch(&mut list, 0);
+        self.stack[at] = Screen::List(list);
+    }
+
     /// Rebuild every list that is made from state, and fetch again those
     /// of the kinds `refetch` picks.
     pub(crate) fn refresh(&mut self, refetch: impl Fn(&Kind) -> bool) {
         for at in 0..self.stack.len() {
             let Screen::List(list) = &self.stack[at] else { continue };
             if list.kind.fetched() {
-                if refetch(&list.kind) && !list.fetching {
-                    let Screen::List(mut list) = std::mem::replace(&mut self.stack[at], Screen::Now) else { unreachable!() };
-                    list.next = None;
-                    self.fetch(&mut list, 0);
-                    self.stack[at] = Screen::List(list);
+                if refetch(&list.kind) && !self.playlist_read_here(at) {
+                    self.read_from_start(at);
                 }
             } else {
                 let entries = self.static_entries(list);
@@ -5945,6 +5989,14 @@ impl App {
     fn command_failed(&mut self, failure: model::Failure) {
         if !self.reach_doubts(&failure) {
             self.say_failure(failure);
+        }
+    }
+
+    /// A change to one of the speakers' lists was not made.
+    fn change_refused(&mut self, failure: Option<model::Failure>) {
+        match failure {
+            Some(failure) => self.command_failed(failure),
+            None => self.show_notice(self.t(Key::NoticeError).to_owned(), String::new()),
         }
     }
 
@@ -6637,7 +6689,7 @@ impl App {
             // A service with no logo of its own keeps CR300's mark: radio's
             // for TuneIn, a note for the rest.
             let mut row = Entry::new(title.clone(), Action::OpenService { sid: id, account, title }).detail(sub).mark(Mark::Opens).menu_lead(if id == 254 { "Radio" } else { "Note" });
-            row.art = icon;
+            row = row.logo(icon);
             rows.push(row);
         }
         rows
@@ -7346,9 +7398,8 @@ impl App {
                         if !nick.is_empty() && nick != text(s, "name") {
                             row = row.detail(nick);
                         }
-                        row.art = icon(s);
                         row.initials = text(s, "initials");
-                        row
+                        row.logo(icon(s))
                     })
                     .collect()
             }
@@ -7372,9 +7423,8 @@ impl App {
                             }
                         };
                         let mut row = Entry::opens_plain(text(s, "name"), Kind::ServiceLink(household.clone(), sid, String::new(), false));
-                        row.art = icon(s);
                         row.initials = text(s, "initials");
-                        row.detail(detail)
+                        row.logo(icon(s)).detail(detail)
                     })
                     .collect()
             }
@@ -8876,7 +8926,14 @@ impl App {
         if kind == Kind::Lyrics && self.settings.lyrics_agreed && matches!(self.top(), Screen::List(l) if l.kind == Kind::NowMenu) {
             self.cover_fly = Some((true, 0.0));
         }
+        // A page of choices for a row goes on showing it at the left.
+        let choices = matches!(kind, Kind::ItemMenu | Kind::QueueRow(_) | Kind::LibRow(_) | Kind::LibDelete(_));
+        let opener = match self.top() {
+            Screen::List(from) if choices => from.for_choices(),
+            _ => None,
+        };
         let mut list = self.new_list(kind, title, account);
+        list.opener = opener;
         if subject.is_some() {
             list.subject = subject;
             list.entries = self.static_entries(&list);
@@ -9423,8 +9480,7 @@ impl App {
                         }
                         let route = if which == LibList::Favorites { "/api/favorites/rename" } else { "/api/playlists/rename" };
                         let body = serde_json::json!({ "zone": self.browse_room(), "id": item.id, "current": item.title, "title": title }).to_string();
-                        self.post(route.to_owned(), body);
-                        return self.lib_changed();
+                        return self.lib_send(route, body, String::new());
                     }
                     if matches!(entry.purpose, Purpose::AccountEmail | Purpose::AccountPass) {
                         if entry.text.trim().is_empty() {
@@ -9571,10 +9627,7 @@ impl App {
             // A message is put away before anything else answers Back.
             Input::Back if self.toast_left > 0.0 => return self.put_toast_away(),
             // Back leaves editing first, as Done does.
-            Input::Back if matches!(self.top(), Screen::List(l) if Some(&l.kind) == self.lib_edit.as_ref()) => {
-                let kind = self.lib_edit.take().unwrap_or(Kind::Rooms);
-                return self.lib_tail(&kind);
-            }
+            Input::Back if matches!(self.top(), Screen::List(l) if Some(&l.kind) == self.lib_edit.as_ref()) => return self.lib_edit_turn(),
             Input::Back if self.queue_edit && matches!(self.top(), Screen::List(l) if l.kind == Kind::Queue) => {
                 self.queue_edit = false;
                 return self.queue_tail();
@@ -9664,13 +9717,19 @@ impl App {
             Input::Select if self.landed < LETTER_PRESS => {}
             Input::Select | Input::Menu => {
                 let Screen::List(list) = self.top() else { return };
+                // On Edit, say, of a list that has not been read that far again.
+                if list.foot.is_some() {
+                    return self.read_on();
+                }
                 let Some(entry) = list.focused() else { return };
-                if entry.dim {
+                // What can't be played can be taken out of a list all the same.
+                let edited = self.lib_edit.as_ref() == Some(&list.kind);
+                if entry.dim && !edited {
                     return;
                 }
                 // Another song may have an old row's number by now: what goes
                 // by that waits until the row has been read again.
-                let by_number = matches!(entry.action, Action::Jump(_)) || self.lib_edit.as_ref() == Some(&list.kind);
+                let by_number = matches!(entry.action, Action::Jump(_)) || edited;
                 if entry.old && by_number {
                     return self.read_on();
                 }
@@ -9686,7 +9745,7 @@ impl App {
     /// Read the page of the list in front that the wheel wants next.
     fn read_on(&mut self) {
         let Screen::List(list) = self.top() else { return };
-        let Some(start) = list.want_page(PAGE, PAGE_AHEAD) else { return };
+        let Some(start) = list.want_page(PAGE, PAGE_AHEAD).filter(|_| !self.playlist_ahead(&list.kind)) else { return };
         let Some(Screen::List(mut list)) = self.stack.pop() else { return };
         self.fetch(&mut list, start);
         self.stack.push(Screen::List(list));
@@ -9767,13 +9826,9 @@ impl App {
             }
             Action::Item(item, _) if self.lib_edit.as_ref() == Some(&from) && lib_list(&from).is_some() => {
                 // In edit mode a row asks what to do with it.
-                let at = match self.top() {
-                    Screen::List(l) => l.number_of(|i| i.id == item.id && i.title == item.title),
-                    _ => None,
-                };
-                if let (Some(which), Some(at)) = (lib_list(&from), at) {
+                if let Some(which) = lib_list(&from) {
                     let title = item.title.clone();
-                    self.push(Kind::LibRow(which, at), title, Some(item));
+                    self.push(Kind::LibRow(which), title, Some(item));
                 }
             }
             Action::Item(item, sid) => {
@@ -10327,15 +10382,8 @@ impl App {
                 self.show_toast(message);
                 self.refresh(|_| false);
             }
-            Action::LibEdit => {
-                let kind = match self.top() {
-                    Screen::List(l) => l.kind.clone(),
-                    _ => return,
-                };
-                self.lib_edit = if self.lib_edit.as_ref() == Some(&kind) { None } else { Some(kind.clone()) };
-                self.lib_tail(&kind);
-            }
-            Action::LibDo(which, at, what) => return self.lib_do(which, at, what),
+            Action::LibEdit => self.lib_edit_turn(),
+            Action::LibDo(which, what) => return self.lib_do(which, what),
             Action::QueueEdit => {
                 self.queue_edit = !self.queue_edit;
                 self.queue_tail();
@@ -11297,9 +11345,9 @@ impl App {
     /// that have gone unused longest.
     fn want_art(&mut self) {
         let mut wanted: Vec<(String, u32)> = Vec::new();
-        // Those of rows, and of what a page is about, fill a square.
+        // Covers, and the pictures of rows, fill a square.
         let mut squares: Vec<(String, u32)> = Vec::new();
-        wanted.extend(self.ring_art().into_iter().map(|p| (p, COVER_SIZE)));
+        squares.extend(self.ring_art().into_iter().map(|p| (p, COVER_SIZE)));
         // The queue page names the service at its foot, with its logo.
         if matches!(self.top(), Screen::List(l) if l.kind == Kind::Queue) && !self.queue_from().is_empty() {
             wanted.extend(self.controlled().and_then(|z| self.service_logo(z)).map(|p| (p, LOGO_ART)));
@@ -11309,7 +11357,7 @@ impl App {
                 if let Some(zone) = self.controlled() {
                     // Try the service's picture first; the speaker's only
                     // if that one fails, or is slow.
-                    wanted.extend(self.covers_in_turn(zone).into_iter().map(|p| (p, COVER_SIZE)));
+                    squares.extend(self.covers_in_turn(zone).into_iter().map(|p| (p, COVER_SIZE)));
                     wanted.extend(self.service_logo(zone).map(|p| (p, LOGO_ART)));
                 }
                 wanted.extend(self.rating_pictures());
@@ -11341,28 +11389,22 @@ impl App {
                 if list.info.as_ref().is_some_and(|info| !info.playing) {
                     squares.extend(self.info_picture(list).map(|p| (p, PREVIEW_ART)));
                 } else if let Some(zone) = self.controlled() {
-                    wanted.extend(self.covers_in_turn(zone).into_iter().map(|p| (p, COVER_SIZE)));
+                    squares.extend(self.covers_in_turn(zone).into_iter().map(|p| (p, COVER_SIZE)));
                 }
             }
             Screen::List(list) => {
-                // The row on the line, large at the left.
-                if let Some(entry) = list.focused().filter(|e| !e.art.is_empty()) {
+                // The one at the left, which is large.
+                if let Some(entry) = list.at_left().filter(|e| !e.art.is_empty()) {
                     squares.push((art_path(&entry.art, PREVIEW_ART), PREVIEW_ART));
                 }
                 for entry in &list.entries[list.drum.visible(list.entries.len())] {
+                    let entry = list.pictured(entry);
                     if !entry.art.is_empty() {
                         squares.push((art_path(&entry.art, THUMB_ART), 40));
                     }
                 }
             }
             Screen::Entry(_) | Screen::Clock | Screen::Slider(_) | Screen::Picker(_) | Screen::Game => {}
-        }
-        // A page about one thing (an album's songs, an item's menu) shows
-        // its picture at the left while the row on the line has none.
-        if let Screen::List(list) = self.top() {
-            if let Some(item) = list.about().filter(|i| !i.art.is_empty()) {
-                squares.push((art_path(&item.art, PREVIEW_ART), PREVIEW_ART));
-            }
         }
         // Off the network a picture waits, and so it does with no backend to
         // ask, or no speaker found that could have it: it would only fail.
@@ -11731,7 +11773,7 @@ fn lib_list(kind: &Kind) -> Option<LibList> {
         Kind::Browse(id) if id == "FV:2" => Some(LibList::Favorites),
         Kind::Browse(id) if id == "SQ:" => Some(LibList::Playlists),
         Kind::Browse(id) if id == "R:0/0" || id == "R:0/1" => Some(LibList::Radio),
-        Kind::Browse(id) if id.strip_prefix("SQ:").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) => Some(LibList::Playlist(id.clone())),
+        Kind::Browse(id) if kind.is_playlist() => Some(LibList::Playlist(id.clone())),
         _ => None,
     }
 }

@@ -320,13 +320,13 @@ fn notes_between(listed: &[u8], than: &str, to: &str) -> Result<String, String> 
 }
 
 /// A stretch of what `url` names, over the network.
-fn fetch_stretch(url: &str, stretch: Stretch) -> Result<Vec<u8>, String> {
+fn fetch_stretch(agent: &ureq::Agent, url: &str, stretch: Stretch) -> Result<Vec<u8>, String> {
     let refused = || "the release's host does not serve parts of a file".to_owned();
     let (at, most) = match stretch {
         // Not every host answers "the last n bytes", so the length is
         // asked for first, with the file's first byte.
         Stretch::Last(n) => {
-            let response = agent().get(url).set("Range", "bytes=0-0").call().map_err(short)?;
+            let response = agent.get(url).set("Range", "bytes=0-0").call().map_err(short)?;
             let whole = response.header("Content-Range").and_then(|h| h.rsplit('/').next()).and_then(|n| n.trim().parse::<u64>().ok()).filter(|_| response.status() == 206).ok_or_else(refused)?;
             (whole.saturating_sub(n), n.min(whole))
         }
@@ -335,7 +335,7 @@ fn fetch_stretch(url: &str, stretch: Stretch) -> Result<Vec<u8>, String> {
     if most > 8 * 1024 * 1024 {
         return Err("the package is not readable".into());
     }
-    let response = agent().get(url).set("Range", &format!("bytes={at}-{}", at + most.max(1) - 1)).call().map_err(short)?;
+    let response = agent.get(url).set("Range", &format!("bytes={at}-{}", at + most.max(1) - 1)).call().map_err(short)?;
     // The whole file in answer means the place does not give stretches.
     if response.status() != 206 {
         return Err(refused());
@@ -345,12 +345,16 @@ fn fetch_stretch(url: &str, stretch: Stretch) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// The newest manifest at `url`, which names a package or a manifest.
+/// The newest manifest at `url`, which names a package or a manifest. It
+/// takes several requests to read one out of a package, and they share their
+/// connections: making one takes a player longer than the answer does. None
+/// is kept until the next look, since it could be dead by then.
 fn fetch_manifest(url: &str, device: &str, key: &str) -> Result<Manifest, String> {
+    let agent = agent();
     if url.ends_with(".zip") {
-        return package_manifest(url, device, key, &|stretch| fetch_stretch(url, stretch));
+        return package_manifest(url, device, key, &|stretch| fetch_stretch(&agent, url, stretch));
     }
-    let response = agent().get(url).call().map_err(short)?;
+    let response = agent.get(url).call().map_err(short)?;
     let mut text = String::new();
     response.into_reader().take(MANIFEST_LIMIT).read_to_string(&mut text).map_err(|e| e.kind().to_string())?;
     parse_manifest(&text, url, key)
@@ -483,6 +487,13 @@ fn point(root: &Path, name: &str, target: &Path) -> std::io::Result<()> {
 /// The version a link under `root` points at.
 fn pointed(root: &Path, name: &str) -> Option<String> {
     fs::read_link(root.join(name)).ok()?.file_name()?.to_str().map(str::to_owned)
+}
+
+/// The version this player had before the one it has now, if that is still
+/// there to go back to. A developer's build has the number of the release it
+/// was made from, as the program itself does.
+pub fn version_before(root: &Path) -> Option<String> {
+    pointed(root, "previous").map(|name| name.split('+').next().unwrap_or_default().to_owned())
 }
 
 fn install(root: &Path, manifest: &Manifest, mut progress: impl FnMut(u8)) -> Result<(), String> {
@@ -764,17 +775,53 @@ pub fn mark_healthy(root: &Path, system: Option<&System>) {
     }
 }
 
+/// What the tests read: an update signed with a key that is made as they run.
+#[cfg(test)]
+mod made {
+    use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    fn pair() -> Ed25519KeyPair {
+        let pair = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        Ed25519KeyPair::from_pkcs8(pair.as_ref()).unwrap()
+    }
+
+    /// The half of a new key that signatures are checked with.
+    pub fn key() -> String {
+        hex(pair().public_key().as_ref())
+    }
+
+    /// A manifest laid out and signed as `scripts/build-release.sh` does it,
+    /// and the key to check it with. Its parts are a byte each, 7 and 9.
+    pub fn manifest() -> (String, String) {
+        let pair = pair();
+        let [app, runtime] = [7u8, 9].map(|byte| hex(digest::digest(&digest::SHA256, &[byte]).as_ref()));
+        // The words older players check too.
+        let words = format!("sonora-pocket update v2\ndevice y2\n9.9.9\n{app} 1\npy3.13-1 {runtime} 1\nplatform 1\n");
+        let signature = hex(pair.sign(words.as_bytes()).as_ref());
+        let text = format!(
+            r#"{{
+  "device": "y2",
+  "version": "9.9.9",
+  "app": {{"url": "sonora-pocket-y2-app-9.9.9.tar.gz", "sha256": "{app}", "size": 1}},
+  "runtime": {{"id": "py3.13-1", "url": "sonora-pocket-y2-runtime-py3.13-1.tar.gz", "sha256": "{runtime}", "size": 1}},
+  "platform": {{"api": 1}},
+  "signature": "{signature}"
+}}"#
+        );
+        (text, hex(pair.public_key().as_ref()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // A key made for these tests only, and a manifest it signed.
-    const TEST_KEY: &str = include_str!("../tests/update/key.pub");
-    const TEST_MANIFEST: &str = include_str!("../tests/update/manifest.json");
-
     #[test]
     fn a_signed_manifest_is_read_and_its_file_names_sit_beside_it() {
-        let m = parse_manifest(TEST_MANIFEST, "https://example.com/releases/manifest.json", TEST_KEY).unwrap();
+        let (text, key) = made::manifest();
+        let m = parse_manifest(&text, "https://example.com/releases/manifest.json", &key).unwrap();
         assert_eq!(m.version, "9.9.9");
         assert_eq!(m.app.url, "https://example.com/releases/sonora-pocket-y2-app-9.9.9.tar.gz");
         assert_eq!(m.device, "y2");
@@ -821,14 +868,14 @@ mod tests {
 
     #[test]
     fn an_update_is_read_out_of_the_package_an_owner_installs_from() {
-        // The test manifest's parts, at the sizes it gives them.
-        let m = parse_manifest(TEST_MANIFEST, "https://example.com/releases/manifest.json", TEST_KEY).unwrap();
-        let (app, runtime) = (vec![7u8; m.app.size as usize], vec![9u8; m.runtime.size as usize]);
+        let (text, key) = made::manifest();
+        let m = parse_manifest(&text, "https://example.com/releases/manifest.json", &key).unwrap();
+        let (app, runtime) = ([7u8], [9u8]);
         let name = |part: &Part| part.url.rsplit('/').next().unwrap().to_owned();
         let (app_name, runtime_name) = (name(&m.app), name(&m.runtime));
         let files: Vec<(&str, &[u8])> = vec![
             (&app_name, &app),
-            ("manifest-y2.json", TEST_MANIFEST.as_bytes()),
+            ("manifest-y2.json", text.as_bytes()),
             (&runtime_name, &runtime),
             ("LICENSE", b"the license"),
         ];
@@ -837,7 +884,7 @@ mod tests {
         assert_eq!(url, "https://example.com/releases/download/v9.9.9/sonora-pocket-y2-update-9.9.9.zip");
         assert_eq!(package_url("https://example.com/releases", "9.9.9", "y2"), None, "a tag is v and the version");
         assert_eq!(package_url("https://example.com/releases", "v../x", "y2"), None);
-        let found = package_manifest(&url, "y2", TEST_KEY, &|s| stretch_of(&zip, s)).unwrap();
+        let found = package_manifest(&url, "y2", &key, &|s| stretch_of(&zip, s)).unwrap();
         assert_eq!(found.version, "9.9.9");
         // Each part is a stretch of the package, and that stretch is the file.
         for (part, data) in [(&found.app, &app), (&found.runtime, &runtime)] {
@@ -846,12 +893,41 @@ mod tests {
             assert_eq!(&zip[at..at + part.size as usize], data.as_slice());
         }
         // A package for another player, or one changed on the way, gives nothing.
-        assert!(package_manifest(&url, "other", TEST_KEY, &|s| stretch_of(&zip, s)).is_err());
+        assert!(package_manifest(&url, "other", &key, &|s| stretch_of(&zip, s)).is_err());
         let mut cut = zip.clone();
         cut.truncate(zip.len() - 30);
-        assert!(package_manifest(&url, "y2", TEST_KEY, &|s| stretch_of(&cut, s)).is_err());
-        let short = package(&[(&app_name, &app[1..]), ("manifest-y2.json", TEST_MANIFEST.as_bytes()), (&runtime_name, &runtime)]);
-        assert!(package_manifest(&url, "y2", TEST_KEY, &|s| stretch_of(&short, s)).is_err());
+        assert!(package_manifest(&url, "y2", &key, &|s| stretch_of(&cut, s)).is_err());
+        let short = package(&[(&app_name, &app[1..]), ("manifest-y2.json", text.as_bytes()), (&runtime_name, &runtime)]);
+        assert!(package_manifest(&url, "y2", &key, &|s| stretch_of(&short, s)).is_err());
+    }
+
+    #[test]
+    fn an_update_is_read_out_of_a_package_over_one_connection() {
+        let (text, key) = made::manifest();
+        let zip = package(&[("sonora-pocket-y2-app-9.9.9.tar.gz", &[7]), ("manifest-y2.json", text.as_bytes()), ("sonora-pocket-y2-runtime-py3.13-1.tar.gz", &[9])]);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/update.zip", server.local_addr().unwrap());
+        // How many requests came over each connection.
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let count = asked.clone();
+        thread::spawn(move || {
+            for stream in server.incoming() {
+                let mut stream = std::io::BufReader::new(stream.unwrap());
+                count.lock().unwrap().push(0);
+                loop {
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") && std::io::BufRead::read_line(&mut stream, &mut head).is_ok_and(|n| n > 0) {}
+                    let Some(range) = head.lines().find_map(|line| line.strip_prefix("Range: bytes=")) else { break };
+                    let (from, to) = range.split_once('-').unwrap();
+                    let (from, to) = (from.parse::<usize>().unwrap(), to.parse::<usize>().unwrap().min(zip.len() - 1));
+                    *count.lock().unwrap().last_mut().unwrap() += 1;
+                    let answer = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{to}/{}\r\nContent-Length: {}\r\n\r\n", zip.len(), to + 1 - from);
+                    stream.get_mut().write_all(&[answer.as_bytes(), &zip[from..=to]].concat()).unwrap();
+                }
+            }
+        });
+        assert_eq!(fetch_manifest(&url, "y2", &key).unwrap().version, "9.9.9");
+        assert_eq!(*asked.lock().unwrap(), [6]);
     }
 
     /// Whether a host serves stretches of a file as the updater asks for
@@ -861,8 +937,8 @@ mod tests {
     #[ignore]
     fn a_host_serves_stretches() {
         let url = std::env::var("SONORA_POCKET_PACKAGE_URL").expect("SONORA_POCKET_PACKAGE_URL names a file");
-        assert_eq!(fetch_stretch(&url, Stretch::Last(100)).unwrap().len(), 100);
-        assert_eq!(fetch_stretch(&url, Stretch::From(10, 30)).unwrap().len(), 30);
+        assert_eq!(fetch_stretch(&agent(), &url, Stretch::Last(100)).unwrap().len(), 100);
+        assert_eq!(fetch_stretch(&agent(), &url, Stretch::From(10, 30)).unwrap().len(), 30);
     }
 
     /// The newest release of a project on the host, found as the updater
@@ -896,10 +972,10 @@ mod tests {
 
     #[test]
     fn a_changed_manifest_or_another_key_is_refused() {
-        let changed = TEST_MANIFEST.replace("9.9.9", "9.9.8");
-        assert!(parse_manifest(&changed, "https://example.com/m.json", TEST_KEY).is_err());
-        let other_key = "00".repeat(32);
-        assert!(parse_manifest(TEST_MANIFEST, "https://example.com/m.json", &other_key).is_err());
+        let (text, key) = made::manifest();
+        assert!(parse_manifest(&text, "https://example.com/m.json", &key).is_ok());
+        assert!(parse_manifest(&text.replace("9.9.9", "9.9.8"), "https://example.com/m.json", &key).is_err());
+        assert!(parse_manifest(&text, "https://example.com/m.json", &made::key()).is_err());
     }
 
     #[test]
@@ -932,20 +1008,13 @@ mod tests {
 
     #[test]
     fn a_manifest_that_still_names_a_system_release_installs_and_the_system_part_is_ignored() {
-        use ring::rand::SystemRandom;
-        use ring::signature::{Ed25519KeyPair, KeyPair};
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let key = hex(pair.public_key().as_ref());
-        let manifest = parse_manifest(TEST_MANIFEST, "https://example.com/m.json", TEST_KEY).unwrap();
-        let mut value: Value = serde_json::from_str(TEST_MANIFEST).unwrap();
-        value["signature"] = Value::String(hex(pair.sign(signed_text(&manifest).as_bytes()).as_ref()));
+        let (text, key) = made::manifest();
+        let manifest = parse_manifest(&text, "https://example.com/m.json", &key).unwrap();
+        let mut value: Value = serde_json::from_str(&text).unwrap();
         value["system"] = serde_json::json!({"release": "1.0.0-test.2", "sequence": 300, "url": "https://example.com/r/manifest.json", "sha256": "ab".repeat(32)});
         value["system_signature"] = Value::String("00".repeat(64));
         let read = parse_manifest(&value.to_string(), "https://example.com/m.json", &key).unwrap();
         assert_eq!(read, manifest);
-        // The words signed are still the ones older players check.
-        assert!(signed_text(&read).starts_with("sonora-pocket update v2\n"));
     }
 }
 
@@ -992,24 +1061,22 @@ mod install_tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    const TEST_KEY: &str = include_str!("../tests/update/key.pub");
-    const TEST_MANIFEST: &str = include_str!("../tests/update/manifest.json");
-
     #[test]
     fn a_version_for_another_platform_contract_is_not_offered() {
-        let m = parse_manifest(TEST_MANIFEST, "https://example.com/m.json", TEST_KEY).unwrap();
+        let (text, key) = made::manifest();
+        let m = parse_manifest(&text, "https://example.com/m.json", &key).unwrap();
         assert_eq!(m.platform_api, 1);
         let here = |api| System { api, release: "1.0.0-test.1".into() };
         assert!(offered_here(&m, Some(&here(1))));
         assert!(!offered_here(&m, Some(&here(2))));
         assert!(offered_here(&m, None));
         // The contract number and the player are under the signature.
-        let changed = TEST_MANIFEST.replace("\"device\": \"y2\"", "\"device\": \"x1\"");
-        assert_ne!(changed, TEST_MANIFEST);
-        assert!(parse_manifest(&changed, "https://example.com/m.json", TEST_KEY).is_err());
-        let changed = TEST_MANIFEST.replace("\"api\": 1", "\"api\": 2");
-        assert_ne!(changed, TEST_MANIFEST);
-        assert!(parse_manifest(&changed, "https://example.com/m.json", TEST_KEY).is_err());
+        let changed = text.replace("\"device\": \"y2\"", "\"device\": \"x1\"");
+        assert_ne!(changed, text);
+        assert!(parse_manifest(&changed, "https://example.com/m.json", &key).is_err());
+        let changed = text.replace("\"api\": 1", "\"api\": 2");
+        assert_ne!(changed, text);
+        assert!(parse_manifest(&changed, "https://example.com/m.json", &key).is_err());
     }
 
     fn installed(name: &str, with_previous: bool) -> PathBuf {
