@@ -46,6 +46,7 @@ fn read(codec: &str) -> &'static str {
         "opus" => "OPUS",
         "wav" => "WAV",
         "aiff" => "AIFF",
+        "wma" => "WMA",
         "ac3" => "AC-3",
         "eac3" => "E-AC-3",
         _ => "",

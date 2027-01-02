@@ -9,7 +9,7 @@ use crate::gpu::Tessellator;
 use crate::input::Input;
 use crate::letters::DETENTS;
 use crate::list::{Action, HostAction, Kind};
-use crate::entry::Purpose;
+use crate::entry::{Cell, Purpose};
 use crate::model::{Event, Request, Zone};
 use crate::sample;
 use crate::text::Fonts;
@@ -53,6 +53,22 @@ fn no_scenes(app: &mut App) {
             }
         }
     }
+}
+
+/// Done on the keyboard, if it can be pressed: the wheel goes to it, and OK.
+pub(crate) fn press_done(app: &mut App) {
+    let on = |app: &App| match app.top() {
+        Screen::Entry(entry) => entry.focused(),
+        _ => panic!("the keyboard"),
+    };
+    let first = on(app);
+    while on(app) != Cell::Done {
+        app.input(Input::WheelCounterclockwise);
+        if on(app) == first {
+            return;
+        }
+    }
+    app.input(Input::Select);
 }
 
 /// Answer every read the app has asked for from the sample household.
@@ -1556,18 +1572,20 @@ mod wifi {
         let Screen::Entry(entry) = app.top() else { panic!("the name is typed") };
         assert_eq!((entry.title.as_str(), entry.label.as_str()), ("Other Network", "Network Name"));
         // An empty name is not taken.
-        keys(&mut app, &[Input::PlayPause]);
+        press_done(&mut app);
         assert!(matches!(app.top(), Screen::Entry(e) if e.purpose == Purpose::WifiName));
-        // "qq", then Done (Play/Pause): its password, which may be empty.
-        keys(&mut app, &[Input::Select, Input::Select, Input::PlayPause]);
+        // "qq", then Done: its password, which may be empty.
+        keys(&mut app, &[Input::Select, Input::Select]);
+        press_done(&mut app);
         let Screen::Entry(entry) = app.top() else { panic!("the password is typed") };
         assert_eq!((entry.purpose, entry.title.as_str(), entry.label.as_str()), (Purpose::HiddenPassword, "qq", "Password, if it has one"));
         // One to seven characters are no password.
-        keys(&mut app, &[Input::Select, Input::PlayPause]);
+        keys(&mut app, &[Input::Select]);
+        press_done(&mut app);
         assert!(matches!(app.top(), Screen::Entry(e) if e.purpose == Purpose::HiddenPassword));
         assert!(app.take_wifi_requests().is_empty());
         keys(&mut app, &[Input::Select; 7]);
-        keys(&mut app, &[Input::PlayPause]);
+        press_done(&mut app);
         assert_eq!(app.take_wifi_requests(), [Request::Join { name: "qq".into(), password: Some("qqqqqqqq".into()), hidden: true }]);
         assert!(app.connecting_shown(), "back to the screen that says how joining goes");
     }
@@ -1579,12 +1597,16 @@ mod wifi {
         app.set_wifi(Wifi { connected: Some("Harbor House".into()), networks: networks(), ..Default::default() });
         app.take_wifi_requests();
         focus(&mut app, "Other Network...");
-        keys(&mut app, &[Input::Select, Input::Select, Input::PlayPause, Input::PlayPause]);
+        keys(&mut app, &[Input::Select, Input::Select]);
+        press_done(&mut app);
+        press_done(&mut app);
         assert_eq!(app.take_wifi_requests(), [Request::Join { name: "q".into(), password: Some(String::new()), hidden: true }]);
         assert_eq!(list(&app).kind, Kind::Wifi, "back on the networks");
-        // Back from the password is the name again.
+        // Out of the password is the name again.
         focus(&mut app, "Other Network...");
-        keys(&mut app, &[Input::Select, Input::Select, Input::PlayPause, Input::Home]);
+        keys(&mut app, &[Input::Select, Input::Select]);
+        press_done(&mut app);
+        keys(&mut app, &[Input::Home]);
         assert!(matches!(app.top(), Screen::Entry(e) if e.purpose == Purpose::WifiName && e.text == "q"));
     }
 
@@ -1720,7 +1742,8 @@ mod wifi {
         keys(&mut app, &[Input::Select]);
         assert!(matches!(app.top(), Screen::Entry(_)));
         // Too short to be a password: Done does nothing yet.
-        keys(&mut app, &[Input::Select, Input::Select, Input::PlayPause]);
+        keys(&mut app, &[Input::Select, Input::Select]);
+        press_done(&mut app);
         assert!(matches!(app.top(), Screen::Entry(_)));
         assert!(app.take_wifi_requests().is_empty());
         // "qq" then seven of "w", one erased with the backspace key, then
@@ -2630,7 +2653,8 @@ fn a_queue_row_moves_and_the_queue_is_saved_by_name() {
     assert_eq!(titles(&app), ["Enter a new name", "Save over an existing playlist"]);
     keys(&mut app, &[Input::Select]);
     assert!(matches!(app.top(), Screen::Entry(_)));
-    keys(&mut app, &[Input::Select, Input::PlayPause]);
+    keys(&mut app, &[Input::Select]);
+    press_done(&mut app);
     let sent = posts(&mut app);
     assert_eq!(sent[0].0, "/api/queue/RINCON_SAMPLE05/save");
     // The name offered, a mix's on a clock not yet set, with a letter typed.
@@ -2685,6 +2709,32 @@ fn a_service_home_of_shelves_opens_each_from_what_came_with_it() {
 }
 
 #[test]
+fn the_buttons_around_the_wheel_go_among_the_keys_of_the_keyboard() {
+    let mut app = app();
+    open_music(&mut app);
+    focus(&mut app, "Search All Services");
+    keys(&mut app, &[Input::Select, Input::Select]);
+    app.take_requests();
+    for (input, to) in [
+        (Input::PlayPause, Cell::Char('a')),
+        (Input::Next, Cell::Char('s')),
+        (Input::Back, Cell::Char('w')),
+        (Input::Previous, Cell::Char('q')),
+        (Input::Back, Cell::Back),
+        (Input::Previous, Cell::Done),
+        // Held no longer than it takes to mute every room, this is down too.
+        (Input::PlayPauseHeld, Cell::Char('p')),
+    ] {
+        keys(&mut app, &[input]);
+        assert!(matches!(app.top(), Screen::Entry(e) if e.focused() == to && e.text == "q"), "{input:?}");
+    }
+    assert!(posts(&mut app).is_empty(), "no room hears of any of it");
+    // Back held leaves, as the key with the arrow does.
+    keys(&mut app, &[Input::Home]);
+    assert_eq!(list(&app).kind, Kind::Music);
+}
+
+#[test]
 fn a_service_and_the_library_are_searched_by_category_from_the_wheel_keyboard() {
     let mut app = app();
     open_music(&mut app);
@@ -2703,7 +2753,8 @@ fn a_service_and_the_library_are_searched_by_category_from_the_wheel_keyboard() 
     keys(&mut app, &[Input::Select]);
     let Screen::Entry(entry) = app.top() else { panic!("the keyboard") };
     assert_eq!((entry.title.as_str(), entry.label.as_str()), ("Harbor Radio", "Stations Search"), "under the source's own heading");
-    keys(&mut app, &[Input::Select, Input::PlayPause]);
+    keys(&mut app, &[Input::Select]);
+    press_done(&mut app);
     let asked = serve(&mut app);
     assert!(matches!(&asked[0], Request::Get { path, .. } if path.contains("/search?") && path.contains("term=q&category=stations")));
     assert_eq!(list(&app).title, "Search Harbor Radio");
@@ -3067,19 +3118,22 @@ fn the_music_library_shows_its_settings_and_adds_a_share_typed_in() {
     assert_eq!(list(&app).entries[4].value, "iTunes\u{ae} Compilations");
     keys(&mut app, &[Input::Select]);
     assert_eq!(titles(&app), ["//nas.example/music", "Add New Share"]);
-    focus(&mut app, "Add New Share");
-    keys(&mut app, &[Input::Select, Input::Select]);
-    for (word, purpose) in [("//nas.example/more", Purpose::SharePath), ("", Purpose::ShareUser), ("", Purpose::SharePass)] {
-        let Screen::Entry(entry) = app.top() else { panic!("a field to type in") };
-        assert_eq!(entry.purpose, purpose);
-        if let Some(Screen::Entry(entry)) = app.stack_top_mut() {
-            entry.text = word.to_owned();
+    for (typed, user, password) in [(["//nas.example/more", "", ""], "", ""), ([" //nas.example/more", "mara ", " tide "], "mara", " tide ")] {
+        focus(&mut app, "Add New Share");
+        keys(&mut app, &[Input::Select, Input::Select]);
+        for (word, purpose) in typed.into_iter().zip([Purpose::SharePath, Purpose::ShareUser, Purpose::SharePass]) {
+            let Screen::Entry(entry) = app.top() else { panic!("a field to type in") };
+            assert_eq!(entry.purpose, purpose);
+            if let Some(Screen::Entry(entry)) = app.stack_top_mut() {
+                entry.text = word.to_owned();
+            }
+            press_done(&mut app);
         }
-        keys(&mut app, &[Input::PlayPause]);
+        let sent = app.take_requests().into_iter().find_map(|r| match r { Request::PostFor { path, body, .. } if path == "/api/library" => Some(body), _ => None });
+        assert_eq!(sent, Some(format!(r#"{{"zone":"RINCON_SAMPLE01","add_path":"//nas.example/more","add_username":"{user}","add_password":"{password}"}}"#)));
+        assert!(app.prose(list(&app)).starts_with("Your new share will be added"));
+        keys(&mut app, &[Input::Back]);
     }
-    let sent = app.take_requests().into_iter().find_map(|r| match r { Request::PostFor { path, body, .. } if path == "/api/library" => Some(body), _ => None });
-    assert_eq!(sent.as_deref(), Some(r#"{"zone":"RINCON_SAMPLE01","add_path":"//nas.example/more","add_username":"","add_password":""}"#));
-    assert!(app.prose(list(&app)).starts_with("Your new share will be added"));
 }
 
 #[test]
@@ -3115,7 +3169,7 @@ fn search_all_services_asks_each_and_lists_what_each_found() {
     keys(&mut app, &[Input::Select]);
     let Some(Screen::Entry(entry)) = app.stack_top_mut() else { panic!("the keyboard") };
     entry.text = "harbor".into();
-    keys(&mut app, &[Input::PlayPause]);
+    press_done(&mut app);
     assert!(matches!(&list(&app).kind, Kind::SearchAll(term) if term == "harbor"));
     serve(&mut app);
     serve(&mut app);
@@ -3176,7 +3230,7 @@ fn a_new_scene_is_named_given_rooms_and_music_and_saved() {
     keys(&mut app, &[Input::Select]);
     let Some(Screen::Entry(entry)) = app.stack_top_mut() else { panic!("the keyboard") };
     entry.text = "Dinner".into();
-    keys(&mut app, &[Input::PlayPause]);
+    press_done(&mut app);
     assert_eq!(titles(&app)[0], "Name (Dinner)");
 
     focus(&mut app, "Rooms (0)");
@@ -3910,10 +3964,10 @@ fn the_sonos_account_signs_in_with_an_email_and_a_password_kept_nowhere() {
     keys(&mut app, &[Input::Select]);
     let Some(Screen::Entry(entry)) = app.stack_top_mut() else { panic!("the email's keyboard") };
     entry.text = "someone@example.com".into();
-    keys(&mut app, &[Input::PlayPause]);
+    press_done(&mut app);
     let Some(Screen::Entry(entry)) = app.stack_top_mut() else { panic!("the password's keyboard") };
     entry.text = "not-a-real-password".into();
-    keys(&mut app, &[Input::PlayPause]);
+    press_done(&mut app);
     assert_eq!(list(&app).kind, Kind::Account, "back on the account's page");
     assert_eq!(titles(&app), ["Signing in…"]);
     let requests = app.take_requests();
@@ -4122,7 +4176,7 @@ fn a_saved_network_offers_to_join_it_change_its_password_or_forget_it() {
     focus(&mut app, "Change Password");
     keys(&mut app, &[Input::Select]);
     assert!(matches!(app.top(), Screen::Entry(_)));
-    keys(&mut app, &[Input::Back]);
+    keys(&mut app, &[Input::Home]);
     // Forgotten, after asking.
     focus(&mut app, "Old Place");
     keys(&mut app, &[Input::Select]);
@@ -4515,6 +4569,25 @@ fn now_playing_asks_for_the_services_again_while_the_playing_ones_logo_is_missin
     assert!(app.zone(&room).and_then(|z| app.service_logo(z)).is_some());
     app.tick(300.0);
     assert!(services(&mut app).is_none(), "found: no more asks");
+}
+
+#[test]
+fn a_service_that_its_system_does_not_list_has_a_logo_all_the_same() {
+    let mut app = app();
+    let mut state = sample::state();
+    let room = app.room.clone();
+    state.zones.iter_mut().find(|z| z.uuid == room).unwrap().transport.service_id = Some(254);
+    app.event(Event::Snapshot(Box::new(state)));
+    let name = app.zone(&room).unwrap().name.clone();
+    focus(&mut app, &name);
+    keys(&mut app, &[Input::Select]);
+    app.tick(0.0);
+    let services = |app: &mut App| app.take_requests().into_iter().find_map(|r| match r { Request::Get { token, path } if path == "/api/services" => Some(token), _ => None });
+    let token = services(&mut app).expect("asked for the logo");
+    app.event(Event::Reply { token, result: Ok(r#"{"households": [{"household": "", "tunein": false, "in_use": [], "available": [], "hidden": [{"id": 254, "name": "Harbor Radio", "icon": "/api/services/logo/254"}]}]}"#.into()) });
+    assert!(app.zone(&room).and_then(|z| app.service_logo(z)).is_some());
+    app.tick(300.0);
+    assert!(services(&mut app).is_none(), "and the list is asked for no more");
 }
 
 #[test]

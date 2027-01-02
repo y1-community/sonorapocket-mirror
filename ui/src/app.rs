@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::drum::{bars_due, Cut, Mark};
-use crate::entry::{EntryScreen, Outcome, Purpose};
+use crate::entry::{EntryScreen, Outcome, Purpose, Way};
 use crate::model::{parse_time, Found};
 use crate::wifi::{self, Security, Wifi};
 use crate::image::{Image, ImageId, Images};
@@ -191,6 +191,10 @@ pub(crate) const STAGE_MOVE: f32 = 0.32;
 pub(crate) const RING_GOES: f32 = 0.18;
 /// The size a service's logo is fetched at.
 pub(crate) const LOGO_ART: u32 = 32;
+/// Where the backend names a system's services: those in use, those that can
+/// be added, and what the system has and doesn't list, which may play all the
+/// same.
+const SERVICE_LISTS: [&str; 3] = ["in_use", "available", "hidden"];
 /// Now Playing asks for the services again this long after a list that
 /// lacked the playing one's logo, doubling each time up to the longest.
 const SERVICES_FIRST_WAIT: f32 = 5.0;
@@ -2294,6 +2298,7 @@ impl App {
             Kind::Doom | Kind::DoomLeave => return self.doom_prose(&list.kind),
             Kind::LocalRefused(detail) | Kind::Said(detail) => return detail.clone(),
             Kind::LocalNeedsLink { service, .. } => return strings::fill(self.t(Key::LocalNeedsLink), &[("service", service)]),
+            Kind::FolderLogin => return self.login_prose(),
             Kind::About => return self.about_prose(),
             Kind::Licenses => return crate::notices::words().to_owned(),
             Kind::UsageSent => return self.usage_sent(),
@@ -2303,7 +2308,7 @@ impl App {
                 return if error.is_empty() { String::new() } else { strings::fill(self.t(Key::IndexError), &[("error", &error)]) };
             }
             Kind::Shares(_) => return self.t(Key::SharesHead).to_owned(),
-            Kind::ShareHow(_) => return self.t(Key::AddShareHow).to_owned(),
+            Kind::ShareHow(_) => return format!("{}\n\n{}", self.t(Key::AddShareHow), self.t(Key::AddShareKeeps)),
             Kind::ShareAdded(_) => return self.t(Key::ShareAdded).to_owned(),
             Kind::ScanAsk(_) => return self.t(Key::ScanAsk).to_owned(),
             Kind::ForgetNetworkAsk(name) => return strings::fill(self.t(Key::ForgetAskWords), &[("name", name)]),
@@ -2564,7 +2569,7 @@ impl App {
         let home = self.state.households.iter().find(|h| h.zone_uuids.iter().any(|u| *u == zone.uuid)).map(|h| h.id.as_str()).unwrap_or("");
         let all = self.services.as_array()?;
         let icons = |h: &serde_json::Value| -> Vec<String> {
-            ["in_use", "available"]
+            SERVICE_LISTS
                 .iter()
                 .filter_map(|k| h.get(*k).and_then(|v| v.as_array()))
                 .flatten()
@@ -4131,6 +4136,7 @@ impl App {
             Kind::SceneQuiet => vec![Entry::new(t(Key::Yes), Action::SceneQuietEnd(true)), Entry::new(t(Key::No), Action::SceneQuietEnd(false))],
             Kind::Doom | Kind::DoomLeave => self.doom_rows(&list.kind),
             Kind::LocalRefused(_) | Kind::Said(_) => vec![Entry::new(t(Key::Ok), Action::Cancel)],
+            Kind::FolderLogin => self.login_rows(),
             Kind::LocalNeedsLink { service, household, sid, account } => vec![self.sign_in_row(household.clone(), *sid, account.clone(), service), Entry::new(t(Key::Ok), Action::Cancel)],
             Kind::InfoText { .. } => Vec::new(),
             Kind::AlarmEdit
@@ -4864,7 +4870,7 @@ impl App {
         if self.rest_reply(token, &result) {
             return;
         }
-        if self.local_doubts(token, &result, failure.as_ref()) || self.local_reply(token, &result) {
+        if self.local_doubts(token, &result, failure.as_ref()) || self.local_reply(token, &result) || self.login_tried(token, &result) {
             return;
         }
         if self.doom_token == Some(token) {
@@ -8515,7 +8521,7 @@ impl App {
 
     /// A service's name, by its id, as the systems list it.
     fn service_name(&self, sid: i64) -> String {
-        let listed = self.services.as_array().into_iter().flatten().flat_map(|h| ["in_use", "available"].into_iter().filter_map(move |k| h.get(k).and_then(|v| v.as_array()))).flatten();
+        let listed = self.services.as_array().into_iter().flatten().flat_map(|h| SERVICE_LISTS.into_iter().filter_map(move |k| h.get(k).and_then(|v| v.as_array()))).flatten();
         let mut name = listed.into_iter().find(|s| s.get("id").and_then(|v| v.as_i64()) == Some(sid)).and_then(|s| s.get("name").and_then(|v| v.as_str())).unwrap_or("").to_owned();
         if name.is_empty() {
             name = self.controlled().filter(|z| z.transport.service_id == Some(sid)).map(|z| z.transport.service_name.clone()).unwrap_or_default();
@@ -9414,7 +9420,7 @@ impl App {
         if self.connecting_shown() {
             return self.connecting_input(input);
         }
-        if input == Input::PlayPauseHeld {
+        if input == Input::PlayPauseHeld && !matches!(self.top(), Screen::Entry(_)) {
             return self.mute_all();
         }
         if matches!(self.top(), Screen::List(l) if l.kind == Kind::Mixer) && self.mixer_input(input) {
@@ -9474,8 +9480,16 @@ impl App {
                     entry.turn(-1);
                     Outcome::None
                 }
-                Input::Next | Input::Previous => {
-                    entry.skip(input == Input::Next);
+                // The buttons around the wheel go where they are on it: Back
+                // is at its top, and Play/Pause at its bottom, where it is
+                // no more than that when held.
+                Input::Back | Input::PlayPause | Input::PlayPauseHeld | Input::Previous | Input::Next => {
+                    entry.go(match input {
+                        Input::Back => Way::Up,
+                        Input::Previous => Way::Left,
+                        Input::Next => Way::Right,
+                        _ => Way::Down,
+                    });
                     Outcome::None
                 }
                 Input::Select => entry.select(),
@@ -9484,8 +9498,6 @@ impl App {
                     entry.hold();
                     Outcome::None
                 }
-                Input::PlayPause if entry.can_finish() => Outcome::Done,
-                Input::Back => entry.back(),
                 Input::Home => Outcome::Leave,
                 _ => Outcome::None,
             };
@@ -9529,7 +9541,8 @@ impl App {
                         return;
                     }
                     if matches!(entry.purpose, Purpose::SharePath | Purpose::ShareUser | Purpose::SharePass) {
-                        let text = entry.text.trim().to_owned();
+                        // A space at either end is a slip, but in a password it may be meant.
+                        let text = if entry.purpose == Purpose::SharePass { entry.text.as_str() } else { entry.text.trim() }.to_owned();
                         if entry.purpose == Purpose::SharePath && text.is_empty() {
                             self.stack.push(Screen::Entry(entry));
                             return;
@@ -9595,6 +9608,18 @@ impl App {
                         self.account_error.clear();
                         self.account_ask("/api/cloud/login", body, true);
                         return self.refresh(|_| false);
+                    }
+                    if entry.purpose == Purpose::FolderUser {
+                        self.login_named(entry.text.trim());
+                        // Back from the password is the name again.
+                        self.stack.push(Screen::Entry(entry));
+                        return self.open_login_field(Purpose::FolderPass);
+                    }
+                    if entry.purpose == Purpose::FolderPass {
+                        while matches!(self.top(), Screen::Entry(_)) {
+                            self.stack.pop();
+                        }
+                        return self.login_given(&entry.text);
                     }
                     if entry.purpose == Purpose::RadioZip {
                         let place: String = entry.text.chars().filter(|c| !c.is_whitespace()).collect();
@@ -10182,6 +10207,7 @@ impl App {
                 self.pop();
                 self.redo_scene_list();
             }
+            Action::FolderLogin => self.open_login_field(Purpose::FolderUser),
             Action::SceneQuietEnd(end) => {
                 let asked = self.scene_quiet.take();
                 self.close_scene_quiet();
@@ -10887,6 +10913,7 @@ impl App {
             Some((_, _, true)) if !self.stack.iter().any(|s| matches!(s, Screen::List(l) if l.kind == Kind::SceneQuiet)) => self.scene_quiet = None,
             _ => {}
         }
+        self.tick_logins();
         // Home has a row and a mark for the scenes once there are any.
         if self.scenes_due && self.have_state && self.online {
             self.scenes_due = false;

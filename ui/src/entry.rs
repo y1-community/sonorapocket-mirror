@@ -3,8 +3,9 @@
 //! Typing with a wheel, on CR300's keyboard: three rows of keys, wider
 //! ones for shift and backspace at the ends of the third, and under them
 //! a bar of four (back, the figures, the space, and the key that
-//! finishes). The wheel walks the keys in reading order, OK presses the
-//! one it is on, and OK held on a letter brings up its capital and its
+//! finishes). The wheel walks the keys in reading order, and the four
+//! buttons around it go to the key over, under, or beside the one it is on.
+//! OK presses that one, and OK held on a letter brings up its capital and its
 //! accented forms over it.
 
 use crate::draw::{DrawList, Rect};
@@ -12,6 +13,7 @@ use crate::drum::BASELINE_SHIFT;
 use crate::list::{Tells, HEADING_H, STATUS_H};
 use crate::style::Style;
 use crate::text::{Fonts, TextStyle};
+use crate::view::{screen_h, screen_w};
 
 const LETTERS: [&str; 3] = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
 const FIGURES: [&str; 3] = ["1234567890", "-/:;()&@\"", ".,?!'#+"];
@@ -39,6 +41,9 @@ const GAP: f32 = 4.0;
 const SIDE_PAD: f32 = 6.0;
 /// The bar's keys, in tenths of the screen's width.
 const BAR: [f32; 4] = [1.5, 2.0, 4.5, 2.0];
+/// How far to one side of a key's middle a walk up or down keeps, which is
+/// more than half a gap.
+const LEAN: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cell {
@@ -60,6 +65,15 @@ pub enum Outcome {
     Done,
     /// Leave, keeping nothing.
     Leave,
+}
+
+/// The side of a key that one of the four buttons goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Up,
+    Down,
+    Left,
+    Right,
 }
 
 /// What the typed text is for.
@@ -88,6 +102,9 @@ pub enum Purpose {
     /// The Sonos account's email, then its password.
     AccountEmail,
     AccountPass,
+    /// The user name that opens a music folder, then its password.
+    FolderUser,
+    FolderPass,
     /// A new name for a favorite or a playlist.
     LibName,
     /// The name of a new playlist the Info item goes into.
@@ -99,8 +116,8 @@ impl Purpose {
     pub fn tells(self) -> Tells {
         match self {
             Purpose::QueueName => Tells::Room,
-            Purpose::RoomName | Purpose::LineInName | Purpose::SharePass | Purpose::RadioZip | Purpose::AccountPass | Purpose::LibName | Purpose::PlaylistName => Tells::Speakers,
-            Purpose::WifiPassword | Purpose::WifiName | Purpose::HiddenPassword | Purpose::DoomName | Purpose::Search | Purpose::SharePath | Purpose::ShareUser | Purpose::SceneName | Purpose::AccountEmail => Tells::Nobody,
+            Purpose::RoomName | Purpose::LineInName | Purpose::SharePass | Purpose::RadioZip | Purpose::AccountPass | Purpose::FolderPass | Purpose::LibName | Purpose::PlaylistName => Tells::Speakers,
+            Purpose::WifiPassword | Purpose::WifiName | Purpose::HiddenPassword | Purpose::DoomName | Purpose::Search | Purpose::SharePath | Purpose::ShareUser | Purpose::SceneName | Purpose::AccountEmail | Purpose::FolderUser => Tells::Nobody,
         }
     }
 
@@ -119,6 +136,8 @@ pub struct EntryScreen {
     shift: bool,
     figures: bool,
     focus: usize,
+    /// Where across the screen a walk up or down began, which it keeps to.
+    column: Option<f32>,
     /// The capital and accented forms of a letter, over it, and the one
     /// the wheel is on.
     hover: Option<(Vec<char>, usize)>,
@@ -154,6 +173,7 @@ impl EntryScreen {
             shift: false,
             figures: false,
             focus: 0,
+            column: None,
             hover: None,
             done_word: done_word.to_owned(),
             space_word: space_word.to_owned(),
@@ -196,8 +216,9 @@ impl EntryScreen {
     }
 
     /// Whether the key that finishes can be pressed: a share's user name or
-    /// password may finish empty; a name or a search may not (CR300's Done
-    /// is off while its first field is empty).
+    /// password may finish empty, and so may the password that opens a folder;
+    /// a name or a search may not (CR300's Done is off while its first field
+    /// is empty).
     pub fn can_finish(&self) -> bool {
         if self.text.chars().count() < self.shortest() {
             return false;
@@ -209,7 +230,7 @@ impl EntryScreen {
         if self.purpose == Purpose::WifiName && self.text.len() > 32 {
             return false;
         }
-        matches!(self.purpose, Purpose::ShareUser | Purpose::SharePass) || !self.text.trim().is_empty()
+        matches!(self.purpose, Purpose::ShareUser | Purpose::SharePass | Purpose::FolderPass) || !self.text.trim().is_empty()
     }
 
     /// The fewest characters Done takes: a WPA password has 8 or more.
@@ -218,7 +239,7 @@ impl EntryScreen {
     }
 
     fn secret(&self) -> bool {
-        matches!(self.purpose, Purpose::SharePass | Purpose::WifiPassword | Purpose::HiddenPassword | Purpose::AccountPass)
+        matches!(self.purpose, Purpose::SharePass | Purpose::WifiPassword | Purpose::HiddenPassword | Purpose::AccountPass | Purpose::FolderPass)
     }
 
     /// Walk the keys; at the ends, round to the other end. Over a held
@@ -228,6 +249,7 @@ impl EntryScreen {
             *at = (*at as i32 + steps).clamp(0, forms.len() as i32 - 1) as usize;
             return;
         }
+        self.column = None;
         // A step at a time, passing over a Done that cannot be pressed.
         let cells = self.cells();
         let n = cells.len() as i32;
@@ -245,19 +267,41 @@ impl EntryScreen {
         self.hover.as_ref().map_or(self.focus as i64, |(_, at)| -1 - *at as i64)
     }
 
-    /// Go to the first key of the next row, or of this or the last one.
-    pub fn skip(&mut self, forward: bool) {
+    /// Go to the key over, under, or beside this one, as they are on the
+    /// screen; from an edge, round to the other. Over a held letter, left and
+    /// right walk its forms, and up and down put them away.
+    pub fn go(&mut self, way: Way) {
+        let step = if matches!(way, Way::Up | Way::Left) { -1 } else { 1 };
+        let across = matches!(way, Way::Left | Way::Right);
         if self.hover.is_some() {
+            if across {
+                self.turn(step);
+            } else {
+                self.hover = None;
+            }
             return;
         }
-        let rows = self.rows();
-        let a = rows[0].len();
-        let b = a + rows[1].len();
-        let c = b + 1 + rows[2].len() + 1;
-        let starts = [0, a, b, c];
-        let at = starts.iter().rposition(|s| *s <= self.focus).unwrap_or(0);
-        let next = if forward { (at + 1) % starts.len() } else if self.focus > starts[at] { at } else { (at + starts.len() - 1) % starts.len() };
-        self.focus = starts[next];
+        let keys = self.layout(screen_w(), screen_h());
+        // A Done that cannot be pressed is passed over here too.
+        let done = self.can_finish();
+        let row = |y: f32| (0..keys.len()).filter(|&i| keys[i].1.y == y && (done || keys[i].0 != Cell::Done)).collect::<Vec<_>>();
+        let here = keys[self.focus.min(keys.len() - 1)].1;
+        if across {
+            self.column = None;
+            let row = row(here.y);
+            let at = row.iter().position(|i| *i == self.focus).unwrap_or(0) as i32;
+            self.focus = row[(at + step).rem_euclid(row.len() as i32) as usize];
+            return;
+        }
+        let mut rows: Vec<f32> = keys.iter().map(|(_, key)| key.y).collect();
+        rows.dedup();
+        let at = rows.iter().position(|y| *y == here.y).unwrap_or(0) as i32;
+        // Under the middle of a key may be the gap between two. Down goes to
+        // the right one and up to the left one, as S is under W and W over S.
+        let column = *self.column.get_or_insert(here.x + here.w / 2.0 + step as f32 * LEAN);
+        let away = |i: &usize| (keys[*i].1.x - column).max(column - keys[*i].1.x - keys[*i].1.w).max(0.0);
+        let next = row(rows[(at + step).rem_euclid(rows.len() as i32) as usize]);
+        self.focus = next.into_iter().min_by(|a, b| away(a).total_cmp(&away(b))).unwrap_or(self.focus);
     }
 
     fn put(&mut self, c: char) {
@@ -280,7 +324,10 @@ impl EntryScreen {
                     self.shift = false;
                 }
             }
-            Cell::Shift => self.shift = !self.shift,
+            Cell::Shift => {
+                self.shift = !self.shift;
+                self.stay_on(Cell::Shift);
+            }
             Cell::Erase => {
                 self.text.pop();
             }
@@ -288,14 +335,18 @@ impl EntryScreen {
             Cell::Figures => {
                 self.figures = !self.figures;
                 self.shift = false;
-                // The wheel stays on the key it pressed.
-                self.focus = self.cells().iter().position(|c| *c == Cell::Figures).unwrap_or(0);
+                self.stay_on(Cell::Figures);
             }
             Cell::Space => self.put(' '),
             Cell::Done if self.can_finish() => return Outcome::Done,
             Cell::Done => {}
         }
         Outcome::None
+    }
+
+    /// The wheel stays on the key it pressed, where other keys have come up.
+    fn stay_on(&mut self, cell: Cell) {
+        self.focus = self.cells().iter().position(|c| *c == cell).unwrap_or(0);
     }
 
     /// OK held: on a letter, its capital and accented forms come up over
@@ -311,15 +362,6 @@ impl EntryScreen {
         }
         self.hover = Some((forms, 0));
         true
-    }
-
-    /// Back puts away a letter's forms; otherwise it leaves, keeping
-    /// nothing, as the bar's back key does.
-    pub fn back(&mut self) -> Outcome {
-        if self.hover.take().is_some() {
-            return Outcome::None;
-        }
-        Outcome::Leave
     }
 
     pub fn moving(&self) -> bool {
@@ -538,8 +580,53 @@ mod tests {
         assert_eq!(e.focused(), Cell::Erase);
         e.select();
         assert_eq!(e.text, "qeZ");
-        // Back leaves, keeping nothing.
-        assert_eq!(e.back(), Outcome::Leave);
+    }
+
+    #[test]
+    fn the_buttons_go_to_the_key_over_under_and_beside() {
+        use Way::*;
+        let walk = |e: &mut EntryScreen, ways: &[Way]| -> Vec<Cell> {
+            ways.iter().map(|way| {
+                e.go(*way);
+                e.focused()
+            }).collect()
+        };
+        let c = Cell::Char;
+        let mut e = entry();
+        assert_eq!(walk(&mut e, &[Right, Down, Down, Up, Up]), [c('w'), c('s'), c('z'), c('s'), c('w')]);
+        // From an edge, round to the other. A dim Done is passed over.
+        assert_eq!(walk(&mut e, &[Left, Left, Down, Down, Down, Down]), [c('q'), c('p'), c('l'), Cell::Erase, Cell::Space, c('p')]);
+        e.text = "12345678".into();
+        assert_eq!(walk(&mut e, &[Up, Right, Left, Left, Up]), [Cell::Done, Cell::Back, Cell::Done, Cell::Space, c('b')]);
+        // The wheel goes on from there, and the buttons from where it stops.
+        e.turn(1);
+        assert_eq!(walk(&mut e, &[Up, Left]), [c('j'), c('h')]);
+    }
+
+    #[test]
+    fn the_buttons_reach_every_key_and_undo_each_other() {
+        use Way::*;
+        for (figures, shift, text) in [(false, false, "12345678"), (true, false, "12345678"), (true, true, "12345678"), (false, false, "")] {
+            let mut e = entry();
+            (e.figures, e.shift, e.text) = (figures, shift, text.into());
+            let mut reached = vec![false; e.cells().len()];
+            let mut next = vec![0];
+            while let Some(from) = next.pop() {
+                if std::mem::replace(&mut reached[from], true) {
+                    continue;
+                }
+                for (way, back) in [(Up, Down), (Down, Up), (Left, Right), (Right, Left)] {
+                    (e.focus, e.column) = (from, None);
+                    e.go(way);
+                    assert_ne!(e.focus, from);
+                    next.push(e.focus);
+                    e.go(back);
+                    assert_eq!(e.focus, from, "{way:?} and {back:?} from {:?}", e.cells()[from]);
+                }
+            }
+            let missed: Vec<Cell> = e.cells().into_iter().zip(reached).filter(|(_, reached)| !reached).map(|(cell, _)| cell).collect();
+            assert_eq!(missed, if text.is_empty() { vec![Cell::Done] } else { vec![] });
+        }
     }
 
     #[test]
@@ -552,7 +639,14 @@ mod tests {
         e.turn(-1);
         e.select();
         assert_eq!(e.focused(), Cell::Figures, "the wheel stays on the key it pressed");
-        e.skip(true);
+        // Shift has more of them, and the wheel stays on it too.
+        e.turn(-10);
+        assert_eq!(e.focused(), Cell::Shift);
+        for more in ['|', '-'] {
+            e.select();
+            assert_eq!((e.focused(), e.cells()[10]), (Cell::Shift, Cell::Char(more)));
+        }
+        e.turn(12);
         assert_eq!(e.focused(), Cell::Char('1'));
         e.select();
         assert_eq!(e.text, " 1");
@@ -592,10 +686,18 @@ mod tests {
         e.select();
         assert_eq!(e.text, "\u{e9}");
         assert!(e.hover().is_none());
-        // Back puts the forms away and types nothing.
-        e.hold();
-        assert_eq!(e.back(), Outcome::None);
-        assert_eq!(e.text, "\u{e9}");
+        // Left and right walk them too. Up and down put them away, and
+        // nothing is typed.
+        for away in [Way::Up, Way::Down] {
+            e.hold();
+            e.go(Way::Right);
+            assert_eq!(e.hover().unwrap().1, 1);
+            e.go(Way::Left);
+            assert_eq!(e.hover().unwrap().1, 0);
+            e.go(away);
+            assert!(e.hover().is_none());
+            assert_eq!((e.focused(), e.text.as_str()), (Cell::Char('e'), "\u{e9}"));
+        }
     }
 
     #[test]

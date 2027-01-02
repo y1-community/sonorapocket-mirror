@@ -35,13 +35,17 @@ Direct dependencies. Their own dependencies are recorded in `Cargo.lock`.
 
 Everything else in `Cargo.lock` is under MIT, Apache-2.0, BSD, ISC, Zlib, or Unicode-3.0 terms (the last for the ICU data that URL parsing pulls in), except `webpki-roots`, Mozilla's list of certificate authorities, which is under CDLA-Permissive-2.0, and Symphonia's own crates (`symphonia-*`), which are under MPL-2.0 like Symphonia. `cargo metadata` lists each one.
 
-A release carries the license text and copyright notices of every crate built into the player's program, and of the fonts, in `THIRD-PARTY-LICENSES.txt` (written by `scripts/make-licenses.py` from the crates' published sources), beside this file in the app's folder on the player and at the top of the owners' package.
+A release carries the license text and copyright notices of every crate built into the player's program, of the fonts, and of the Windows Media Audio decoder, in `THIRD-PARTY-LICENSES.txt` (written by `scripts/make-licenses.py` from the crates' published sources), beside this file in the app's folder on the player and at the top of the owners' package.
 
 Symphonia is used unchanged, at the version `Cargo.lock` names. Its source, under MPL-2.0, is at https://github.com/pdeljanov/Symphonia and on crates.io.
 
 ## Tables
 
 The names of the audio formats a soundbar reports on its TV input are looked up by the code the speaker gives (`tv_format` in `ui/src/app.rs`, with the `tvFormat.*` strings from Sonora). The codes are those of `AUDIO_INPUT_FORMATS` in [SoCo](https://github.com/SoCo/SoCo) (master, 18effdc), as Sonora carries them; SoCo is under the MIT license, Copyright (c) Rahim Sonawalla and individual contributors.
+
+## Windows Media Audio
+
+How Windows Media Audio, versions 1 and 2, is taken apart comes from [FFmpeg](https://ffmpeg.org/), Copyright (c) 2002 The FFmpeg Project, under the GNU Lesser General Public License, version 2.1 or (at your option) any later version. `runtime/src/wma/decoder.rs` is the decoder of its `libavcodec` (`wma.c` and `wmadec.c` of n7.1) written again in Rust, and `runtime/src/wma/tables.rs` holds the tables of its `wmadata.h` and one of its `aactab.c`, written down another way. Both were changed in 2027 and stay under that license, whose text is in `scripts/licenses/LGPL-2.1.txt`.
 
 ## The Y2's boot splash
 

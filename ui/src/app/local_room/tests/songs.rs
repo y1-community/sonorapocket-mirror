@@ -292,7 +292,7 @@ fn the_list_is_saved_over_a_playlist_of_its_own_system() {
     press(&mut app, "Enter a new name");
     let Some(Screen::Entry(entry)) = app.stack_top_mut() else { panic!("the keyboard") };
     entry.text = "Winter".into();
-    app.input(Input::PlayPause);
+    crate::tests::press_done(&mut app);
     let sent = asked(&mut app);
     assert_eq!((sent[0].1.as_str(), sent[0].2.as_str()), ("/api/stream/s1/save", r#"{"object_id":"","title":"Winter","zone":"RINCON_ONE"}"#));
 }

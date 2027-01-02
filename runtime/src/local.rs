@@ -50,6 +50,7 @@ use symphonia::core::units::Time;
 use crate::audio::Stream;
 use crate::fm::{News, Radio};
 use crate::hls::Hls;
+use crate::wma;
 
 /// What is held decoded ahead of the card: two seconds, for a network
 /// that pauses now and then.
@@ -1080,7 +1081,7 @@ fn decode(url: &str, from: f64, sound: &Stream, alive: &Alive, gate: &mut Option
     };
     let stream = MediaSourceStream::new(source, Default::default());
     let none = |why: &str| Fault::Unplayable(format!("{mime}: {why}"));
-    let mut format = symphonia::default::get_probe().probe(&hint, stream, FormatOptions::default(), MetadataOptions::default()).map_err(|e| match e {
+    let mut format = wma::CONTAINERS.probe(&hint, stream, FormatOptions::default(), MetadataOptions::default()).map_err(|e| match e {
         // All of it has come, and there is nothing in it to play.
         Error::IoError(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => none(&e.to_string()),
         Error::IoError(e) => e.into(),
@@ -1119,7 +1120,7 @@ fn decode(url: &str, from: f64, sound: &Stream, alive: &Alive, gate: &mut Option
     // Gapless: the decoder drops the padding an encoder put at either end of
     // an MP3. That of an MP4 is left to us, and falls before the track's
     // start and after its end.
-    let mut decoder = symphonia::default::get_codecs().make_audio_decoder(&params, &AudioDecoderOptions::default().gapless(true))?;
+    let mut decoder = wma::CODECS.make_audio_decoder(&params, &AudioDecoderOptions::default().gapless(true))?;
     // How far into the track the next audio decoded falls, in seconds.
     let mut clock = opens_at - lead;
     // A playlist's pieces are joined from the one the place is in, and
@@ -1662,7 +1663,11 @@ mod tests {
     fn serve_on(listener: std::net::TcpListener, body: Vec<u8>, ranges: bool, cuts: &[usize]) -> Arc<Mutex<Vec<usize>>> {
         use std::io::{BufRead, BufReader, Write};
         let mut cuts = cuts.to_vec().into_iter();
-        let kind = if body[4..].starts_with(b"ftyp") { "audio/mp4" } else { "audio/wav" };
+        let kind = match body[..8] {
+            [_, _, _, _, b'f', b't', b'y', b'p'] => "audio/mp4",
+            [0x30, 0x26, 0xb2, 0x75, ..] => "audio/x-ms-wma",
+            _ => "audio/wav",
+        };
         let asked = Arc::new(Mutex::new(Vec::new()));
         let places = asked.clone();
         thread::spawn(move || {
@@ -1734,6 +1739,31 @@ mod tests {
 
             assert!(heard.first().is_some_and(|f| (f[0] - 7000).abs() <= 2), "{:?}, ranges {ranges}", heard.first());
             assert!((seconds(heard.len()) - 3.0).abs() < 0.1, "{} s after the move, ranges {ranges}", seconds(heard.len()));
+        }
+    }
+
+    #[test]
+    fn windows_media_audio_plays_and_is_moved_within() {
+        // Each quarter of a second is a note of its own, 250 Hz and so many
+        // times 170, by which it is known.
+        let notes = |heard: &[[i16; 2]]| -> Vec<i32> {
+            heard.chunks_exact(RATE as usize / 4).map(|quarter| {
+                let waves = quarter.windows(2).filter(|two| two[0][0] < 0 && two[1][0] >= 0).count();
+                ((waves as f32 * 4.0 - 250.0) / 170.0).round() as i32
+            }).collect()
+        };
+        let all: Vec<i32> = (0..20).map(|quarter| quarter * 3 % 11).collect();
+        for (way, ranges) in [(&wma::WAYS[0], true), (&wma::WAYS[1], true), (&wma::WAYS[4], false)] {
+            let body = wma::made(way, 5.0);
+            let (heard, _) = played(&serve(body.clone(), ranges, &[]), None);
+            assert_eq!(notes(&heard), all, "{way:?}");
+            // (The last frame is filled up, and one of silence comes after it.)
+            assert!(heard.len() < RATE as usize * 52 / 10, "{way:?}: {}", heard.len());
+            let (heard, _) = played(&serve(body.clone(), ranges, &[]), Some(3.0));
+            assert_eq!(notes(&heard), all[12..], "{way:?} from 3 s");
+            // One whose connection gives out is taken up where it stopped.
+            let (heard, _) = played(&serve(body.clone(), ranges, &[body.len() / 2]), None);
+            assert_eq!(notes(&heard), all, "{way:?} in two parts");
         }
     }
 

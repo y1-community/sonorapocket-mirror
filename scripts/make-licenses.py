@@ -92,6 +92,7 @@ def main():
     extra = [
         ("Roboto Flex (the interface's font)", top / "ui/assets/fonts/RobotoFlex-OFL.txt"),
         ("Noto Sans, twelve scripts (the interface's fonts)", top / "ui/assets/fonts/Noto-OFL.txt"),
+        ("The Windows Media Audio decoder, after FFmpeg's (Copyright (c) 2002 The FFmpeg Project; LGPL-2.1-or-later)", top / "scripts/licenses/LGPL-2.1.txt"),
     ]
     extra += [(f"{f.parent.parent.name}: {f.name}", f) for f in sorted(top.glob("devices/*/*/LICENSE-*"))]
     for title, f in extra:

@@ -402,7 +402,7 @@ fn a_search_of_every_service_says_that_it_is_still_going() {
     keys(&mut app, &[Input::Select]);
     let Some(Screen::Entry(entry)) = app.stack_top_mut() else { panic!("the keyboard") };
     entry.text = "harbor".into();
-    keys(&mut app, &[Input::PlayPause]);
+    press_done(&mut app);
     assert!(list(&app).waiting() && titles(&app).is_empty());
     let get = |app: &mut App, start: &str| -> Vec<u64> {
         app.take_requests().into_iter().filter_map(|r| match r { Request::Get { token, path } if path.starts_with(start) => Some(token), _ => None }).collect()
@@ -435,10 +435,10 @@ fn a_search_that_finds_nothing_names_what_it_searched() {
         }
         let Some(Screen::Entry(entry)) = app.stack_top_mut() else { panic!("the keyboard") };
         entry.text = "tide".into();
-        keys(&mut app, &[Input::PlayPause]);
+        press_done(&mut app);
         let asked = asked_token(&app.take_requests());
         answer(&mut app, asked, r#"{"categories": []}"#);
         assert_eq!(list(&app).message, format!("No results found in {said}. Please retype, or try a different category."));
-        keys(&mut app, &[Input::Back, Input::Back]);
+        keys(&mut app, &[Input::Back, Input::Home]);
     }
 }

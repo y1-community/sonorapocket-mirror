@@ -389,7 +389,12 @@ impl App {
         let nothing = match result {
             Ok(body) => {
                 let answer: Answer = serde_json::from_str(body).unwrap_or_default();
-                answer.url.is_empty() && answer.session.is_empty() && matches!(answer.reason.as_str(), "" | "unknown" | "service-refused")
+                answer.url.is_empty() && match answer.reason.as_str() {
+                    // (A list that was made again has a session and no song.)
+                    "" => answer.session.is_empty(),
+                    "unknown" | "service-refused" | "library-away" => true,
+                    _ => false,
+                }
             }
             // (The first time, its session may only have been let go.)
             Err(_) => local.steps.get(&token).is_none_or(|asked| asked.again),

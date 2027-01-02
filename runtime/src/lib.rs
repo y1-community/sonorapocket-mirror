@@ -71,6 +71,7 @@ pub mod mixer;
 pub mod panel;
 mod usage;
 pub mod wifi;
+mod wma;
 
 use std::os::fd::RawFd;
 use std::path::PathBuf;

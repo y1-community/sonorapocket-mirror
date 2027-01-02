@@ -114,7 +114,7 @@ cargo run -p sonora-sim -- --device x1 --snapshot out.png --keys s,d --style cit
 
 - `profile`: the player's `Profile`, `sonora_ui::device::by_id("x1")`.
 - `install_root`: the folder the app is installed in, with `versions/`, `runtimes/`, `current`, and the rest that `update/` keeps there.
-- `keys`: the names of the player's input devices (as in `/sys/class/input/*/device/name`) and what each key code means. A wheel is two codes, `Forward` and `Back`; a player without one can give that meaning to two buttons.
+- `keys`: the names of the player's input devices (as in `/sys/class/input/*/device/name`) and what each key code means. A wheel is two codes, `Forward` and `Back`; a player without one can give that meaning to two buttons. On the keyboard, `Return`, `PlayPause`, `Previous`, and `Next` go up, down, left, and right, as they sit around the Y2's wheel.
 - `sound`: the ALSA device for the player's own sound, and anything to switch on around a stream (an amplifier, or the speaker or headphone path). `sonora_runtime::mixer` sets a card's controls and names a Bluetooth stream.
 - `headphones` and `tuner`, optional: the input device whose switch reports a plug in the headphone jack, so that the sound follows it, and an FM tuner whose sound arrives on an ALSA capture device, which adds FM Radio to the player's own room.
 - `bluetooth` and `network`, optional: the player's Bluetooth radio, and whether it is online, whether it has an address yet (Pocket waits for one after a sleep), and how to switch Wi-Fi on if its system keeps a switch.

@@ -12,13 +12,14 @@
 //! back as a list and a session, and the session is how the next track, a
 //! jump in the list, and the list's edits are asked for.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
 use super::*;
 
 mod cut_off;
+mod folder_login;
 mod plays;
 #[cfg(test)]
 mod presses;
@@ -278,6 +279,29 @@ struct Unplayed {
     title: String,
     reason: String,
     service: String,
+    /// For a song of the music library: its folder, the computer or drive
+    /// that is on, and the user whose login opens the folder no longer.
+    folder: String,
+    server: String,
+    username: String,
+}
+
+impl Unplayed {
+    /// Its folder needs a login, or another one than the backend has.
+    fn locked(&self) -> bool {
+        self.reason.starts_with("library-login")
+    }
+
+    /// What has the same wrong with all that is its own: a service, a file
+    /// server, or a folder.
+    fn of_all(&self) -> &str {
+        match self.reason.as_str() {
+            "service-refused" | "stream-limit" => &self.service,
+            "library-away" | "library-closed" => &self.server,
+            _ if self.locked() => &self.folder,
+            _ => "",
+        }
+    }
 }
 
 /// Why the room goes on to another track.
@@ -360,6 +384,13 @@ struct Answer {
     url: String,
     reason: String,
     service: String,
+    /// As `Unplayed` has them.
+    folder: String,
+    server: String,
+    username: String,
+    /// The owner has been asked for the login of its folder, and would not
+    /// give it. (Said here, and not by the backend.)
+    declined: bool,
     /// The name of a track of the list that is refused.
     title: String,
     /// The tracks of the list gone past on the way to this one.
@@ -385,6 +416,13 @@ struct Answer {
     program: Option<Program>,
     from: f32,
     hold: bool,
+}
+
+impl Answer {
+    /// What it refuses, which is called `title`.
+    fn unplayed(&self, title: String, reason: String) -> Unplayed {
+        Unplayed { title, reason, service: self.service.clone(), folder: self.folder.clone(), server: self.server.clone(), username: self.username.clone() }
+    }
 }
 
 /// A list as the backend sends it. Each row names its service as `sid`,
@@ -462,9 +500,11 @@ pub(crate) struct Local {
     /// The host has said that what plays is over, and has the last seconds
     /// of it still to play.
     ending: bool,
-    /// The services that have refused a track of what plays, each told of
-    /// once.
+    /// The services that have refused a track of what plays, and the folders
+    /// and file servers that have (`Unplayed::of_all`), each told of once.
     refusing: HashSet<String>,
+    /// The music folders whose login the owner is asked for.
+    logins: folder_login::Logins,
     /// Tracks in a row the host could make nothing of.
     failures: usize,
     /// A shuffled list's first answer, held while a track at random is
@@ -569,9 +609,18 @@ fn of_system(mut item: Item, zone: &str) -> Item {
 /// broadcast's (`now_lines::live`).
 const UNSAID: &str = "-:--:--";
 
+fn begins_with(uri: &str, scheme: &str) -> bool {
+    uri.get(..scheme.len()).is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+}
+
+/// The address of a song of the music library, which is where its file is.
+fn is_file(uri: &str) -> bool {
+    begins_with(uri, "x-file-cifs:")
+}
+
 /// The address of a song, as against a station's or a list's.
 fn is_song(uri: &str) -> bool {
-    ["x-sonos-http:", "x-sonosprog-http:", "x-sonosapi-hls-static:", "x-sonos-spotify:"].iter().any(|scheme| uri.get(..scheme.len()).is_some_and(|head| head.eq_ignore_ascii_case(scheme)))
+    is_file(uri) || ["x-sonos-http:", "x-sonosprog-http:", "x-sonosapi-hls-static:", "x-sonos-spotify:"].iter().any(|scheme| begins_with(uri, scheme))
 }
 
 /// The song of a row of the list, named as its service names it. The row has
@@ -618,7 +667,7 @@ impl Local {
     /// length that comes through the backend may name what is on, as a
     /// speaker reads it from the stream itself.
     fn ask_titles(&mut self) {
-        let titled = self.url.starts_with(PASSED_ON) && self.stated <= 0.0 && !self.in_list && self.program.is_none();
+        let titled = self.url.starts_with(PASSED_ON) && self.stated <= 0.0 && !self.in_list && self.program.is_none() && !is_file(&self.asked.uri);
         self.title_due = titled.then_some(TITLE_FIRST);
         self.title_token = None;
         self.title_misses = 0;
@@ -1394,6 +1443,10 @@ impl App {
 
     /// Whether this answer is the room's, which it then takes.
     pub(super) fn local_reply(&mut self, token: u64, result: &Result<String, String>) -> bool {
+        self.local_wants_login(token, result) || self.local_takes(token, result)
+    }
+
+    fn local_takes(&mut self, token: u64, result: &Result<String, String>) -> bool {
         let from = self.next_id;
         if !self.local_answered(token, result) {
             return false;
@@ -1516,15 +1569,22 @@ impl App {
     /// the account that `uri` came from. `home` is the room it was asked
     /// for through.
     fn local_turned_down(&mut self, answer: &Answer, uri: &str, home: &str) {
+        // Somebody who would not give a login knows why nothing plays.
+        if answer.declined {
+            if let Some(local) = &mut self.local {
+                local.refused = true;
+            }
+            return;
+        }
         let household = self.system_of(home).unwrap_or_default().to_owned();
         let sid = self.service_named(&household, &answer.service).filter(|_| answer.reason == "needs-link");
         let Some(sid) = sid else {
-            let detail = self.refusal(&answer.reason, &answer.service);
+            let detail = self.refusal(&answer.reason, &answer.service, &answer.server);
             return self.local_refused(detail);
         };
         // A service that has refused a sign-in from here plays on speakers only.
         if self.no_sign_in.contains(&(household.clone(), sid)) {
-            let detail = self.refusal("service-refused", &answer.service);
+            let detail = self.refusal("service-refused", &answer.service, "");
             return self.local_refused(detail);
         }
         let named = if crate::info::sid_of(uri) == sid { crate::info::account_of(uri) } else { "" };
@@ -1542,7 +1602,7 @@ impl App {
             return;
         }
         self.stack.retain(|s| !offers(s) && !matches!(s, Screen::List(l) if matches!(l.kind, Kind::ServiceLink(..))));
-        let detail = self.refusal("service-refused", service);
+        let detail = self.refusal("service-refused", service, "");
         self.local_refused(detail);
     }
 
@@ -1550,24 +1610,33 @@ impl App {
     /// of by name, as one a speaker can't play is: nobody has just picked it.
     /// A service that refuses, or lets an account play in only so many places,
     /// does so for every track of its own, and is told of once for as long as
-    /// the list goes on past them (Sonora's sayUnplayed).
+    /// the list goes on past them, and so are a file server that is away and a
+    /// folder that is locked (Sonora's sayUnplayed).
     fn local_unplayed(&mut self, track: &Unplayed, going: bool) {
         // A station has let the owner skip as often as it does.
         if track.reason == "skip-limit" {
             return self.show_notice(self.t(Key::SkipLimitTitle).to_owned(), self.t(Key::SkipLimitBody).to_owned());
         }
         let Some(local) = &mut self.local else { return };
-        if going && matches!(track.reason.as_str(), "service-refused" | "stream-limit") && !local.refusing.insert(track.service.clone()) {
+        // The question about its folder says enough.
+        if track.locked() && local.logins.asks(&track.folder) {
+            return;
+        }
+        if going && !track.of_all().is_empty() && !local.refusing.insert(track.of_all().to_owned()) {
             return;
         }
         if track.title.is_empty() {
-            return self.show_notice(self.t(Key::LocalCannotPlay).to_owned(), self.refusal(&track.reason, &track.service));
+            self.show_notice(self.t(Key::LocalCannotPlay).to_owned(), self.refusal(&track.reason, &track.service, &track.server));
+        } else {
+            self.show_notice(self.t(Key::CannotPlayTitle).to_owned(), self.local_unplayed_words(track));
         }
-        self.show_notice(self.t(Key::CannotPlayTitle).to_owned(), self.local_unplayed_words(track));
+        if track.locked() {
+            self.local_told_of(&track.folder);
+        }
     }
 
     fn local_unplayed_words(&self, track: &Unplayed) -> String {
-        let reason = self.refusal(&track.reason, &track.service);
+        let reason = self.refusal(&track.reason, &track.service, &track.server);
         strings::fill(self.t(Key::CannotPlayDetail), &[("room", self.t(Key::LocalName)), ("item", &track.title), ("reason", &reason)])
     }
 
@@ -1580,7 +1649,7 @@ impl App {
             return self.local_turned_down(answer, uri, home);
         }
         if !awaited.early && !awaited.paused {
-            self.local_unplayed(&Unplayed { title, reason: awaited.reason(answer), service: answer.service.clone() }, false);
+            self.local_unplayed(&answer.unplayed(title, awaited.reason(answer)), false);
         }
     }
 
@@ -1597,7 +1666,7 @@ impl App {
         let title = shown.filter(|_| awaited.anew && answer.title.is_empty()).unwrap_or_else(|| answer.title.clone());
         let quiet = awaited.early || (awaited.follows && awaited.paused);
         if !quiet && (answer.reason != "ended" || untold) {
-            self.local_unplayed(&Unplayed { title, reason: awaited.reason(answer), service: answer.service.clone() }, false);
+            self.local_unplayed(&answer.unplayed(title, awaited.reason(answer)), false);
         }
     }
 
@@ -1622,7 +1691,7 @@ impl App {
         true
     }
 
-    fn refusal(&self, reason: &str, service: &str) -> String {
+    fn refusal(&self, reason: &str, service: &str, server: &str) -> String {
         let key = match reason {
             "needs-speaker" => Key::LocalNeedsSpeaker,
             "needs-queue" => Key::LocalNeedsQueue,
@@ -1631,9 +1700,12 @@ impl App {
             "protected" => Key::LocalProtected,
             "gone" => Key::CannotPlayMissing,
             "stream-limit" => Key::CannotPlayStreamLimit,
+            "library-login" | "library-login-refused" => Key::LocalLibraryLogin,
+            "library-away" => Key::LocalLibraryAway,
+            "library-closed" => Key::LocalLibraryClosed,
             _ => Key::PlayerCannotPlay,
         };
-        strings::fill(self.t(key), &[("service", service)])
+        strings::fill(self.t(key), &[("service", service), ("server", server)])
     }
 
     /// An answer that names a track or a station to play.
@@ -1818,6 +1890,8 @@ impl App {
             "radio"
         } else if listed_any {
             "queue"
+        } else if is_file(&asked.uri) {
+            "library_track"
         } else {
             "service_track"
         }
@@ -2973,7 +3047,7 @@ mod tests {
         let mut app = app();
         let system = |id: &str, generation: &str, room: &str| model::Household { id: id.into(), generation: generation.into(), zone_uuids: vec![room.into()], ..Default::default() };
         app.state.households = vec![system("Sonos_ONE", "S1", "RINCON_ONE"), system("Sonos_TWO", "S2", "RINCON_TWO")];
-        app.services = serde_json::json!([{ "household": "Sonos_ONE", "in_use": [{ "id": 9, "name": "Tidewater Music" }, { "id": 12, "name": "Harbor Music" }] }]);
+        app.services = serde_json::json!([{ "household": "Sonos_ONE", "in_use": [{ "id": 9, "name": "Tidewater Music" }], "hidden": [{ "id": 12, "name": "Harbor Music" }] }]);
         app
     }
 
@@ -3107,7 +3181,7 @@ mod tests {
     #[test]
     fn a_refusal_is_explained_and_nothing_plays() {
         let mut app = app();
-        app.local_command("source", r#"{"uri":"x-file-cifs://share/a.mp3"}"#);
+        app.local_command("source", r#"{"uri":"x-rincon-stream:RINCON_SAMPLE05"}"#);
         answer(&mut app, r#"{"url":"","reason":"needs-speaker"}"#);
         assert!(app.take_local_out().is_empty());
         assert!(matches!(app.top(), Screen::List(l) if matches!(l.kind, Kind::LocalRefused(_))));
@@ -3638,8 +3712,8 @@ mod tests {
         let text = crate::text::TextStyle { size: 12.0, weight: 400, color: crate::color::Color::rgb(0xffffff) };
         for locale in crate::strings::LOCALES {
             let app = App::new(Settings { locale: locale.to_owned(), ..Default::default() }, crate::device::TEST);
-            for reason in ["needs-speaker", "needs-queue", "needs-link", "service-refused", "protected", "gone", "stream-limit", "format"] {
-                let words = app.local_unplayed_words(&Unplayed { title: "The Long Way Down to the Water (Live)".into(), reason: reason.into(), service: "Tidewater Music".into() });
+            for reason in ["needs-speaker", "needs-queue", "needs-link", "service-refused", "protected", "gone", "stream-limit", "format", "library-login", "library-away", "library-closed"] {
+                let words = app.local_unplayed_words(&Unplayed { title: "The Long Way Down to the Water (Live)".into(), reason: reason.into(), service: "Tidewater Music".into(), server: "NAS".repeat(6), ..Unplayed::default() });
                 let shown = crate::view::message_lines(&mut fonts, &words, text).concat();
                 assert_eq!(shown.replace(' ', ""), words.replace(' ', ""), "{locale}");
             }
@@ -4209,7 +4283,7 @@ mod tests {
         let mut app = app();
         listed_album(&mut app, 3);
         let before = app.settings().local_last.clone();
-        app.local_command("source", r#"{"uri":"x-file-cifs://share/a.mp3","title":"A File"}"#);
+        app.local_command("source", r#"{"uri":"x-rincon-stream:RINCON_SAMPLE05","title":"Line-In"}"#);
         answer(&mut app, r#"{"url":"","reason":"needs-speaker"}"#);
         assert!(app.take_local_out().is_empty(), "what plays is left playing");
         let zone = app.zone(LOCAL_UUID).unwrap();

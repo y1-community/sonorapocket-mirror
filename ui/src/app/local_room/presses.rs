@@ -7,6 +7,7 @@
 use super::*;
 
 mod goes_on;
+mod login;
 mod lost;
 mod played;
 mod program;
@@ -42,7 +43,7 @@ fn song(n: usize) -> serde_json::Value {
 }
 
 fn refused(n: usize) -> serde_json::Value {
-    serde_json::json!({ "url": "", "title": format!("Song {n}"), "reason": "service-refused", "service": "Harbor Music" })
+    serde_json::json!({ "url": "", "title": format!("Song {n}"), "reason": "service-refused", "service": "Harbor Music", "session": "S" })
 }
 
 impl Room {
@@ -87,9 +88,10 @@ impl Room {
     fn settle(&mut self) {
         for request in self.app.take_requests() {
             match request {
-                Request::Get { token, path } if !path.starts_with("/api/stream/format") => self.sent.push((token, path, serde_json::Value::Null)),
+                // (What the house is asked for besides is not the room's.)
+                Request::Get { token, path } if path.starts_with("/api/stream") && !path.starts_with("/api/stream/format") => self.sent.push((token, path, serde_json::Value::Null)),
                 Request::PostFor { path, body, .. } if path.ends_with("/played") => self.heard.push((path, serde_json::from_str(&body).unwrap())),
-                Request::PostFor { token, path, body } => self.sent.push((token, path, serde_json::from_str(&body).unwrap())),
+                Request::PostFor { token, path, body } if path.starts_with("/api/stream") || path.starts_with("/api/library") => self.sent.push((token, path, serde_json::from_str(&body).unwrap())),
                 _ => {}
             }
         }

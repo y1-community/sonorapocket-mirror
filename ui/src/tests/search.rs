@@ -82,7 +82,7 @@ pub(super) fn press(app: &mut App, row: &str, services: &Value) -> Vec<(u64, Str
 fn search_for(app: &mut App, words: &str, services: &Value) -> Vec<(u64, String)> {
     let Some(Screen::Entry(entry)) = app.stack_top_mut() else { panic!("the keyboard") };
     entry.text = words.into();
-    keys(app, &[Input::PlayPause]);
+    press_done(app);
     reads(app, services)
 }
 
@@ -363,7 +363,7 @@ fn a_service_is_searched_by_each_kind_of_thing_once_or_straight_away() {
     assert_eq!((list(&app).title.as_str(), titles(&app)), ("Search", vec!["Albums", "Artists"]));
 
     // With one kind, or none, there is nothing to choose: the keyboard comes,
-    // and Back from it goes to the service's page.
+    // and out of it is the service's page.
     for (offered, prompt, category) in [(&["all", "stations"][..], "Stations Search", "category=stations&"), (&["all"][..], "Search Tidewater Music", "category=&"), (&[][..], "Search Tidewater Music", "category=&")] {
         let mut app = open(&kinds(offered));
         assert_eq!(keyboard(&app), ("Tidewater Music", prompt));
@@ -371,7 +371,7 @@ fn a_service_is_searched_by_each_kind_of_thing_once_or_straight_away() {
         assert!(asked[0].1.contains(category), "{offered:?}");
         keys(&mut app, &[Input::Back]);
         assert_eq!(keyboard(&app), ("Tidewater Music", prompt), "back to the words");
-        keys(&mut app, &[Input::Back]);
+        keys(&mut app, &[Input::Home]);
         assert_eq!(titles(&app), ["Search", "Albums"]);
     }
 
@@ -425,7 +425,7 @@ fn a_search_of_the_library_is_headed_as_one() {
     let Some(Screen::Entry(entry)) = app.stack_top_mut() else { panic!("the keyboard") };
     entry.text = "tide".into();
     app.take_requests();
-    keys(&mut app, &[Input::PlayPause]);
+    press_done(&mut app);
     assert_eq!(list(&app).title, "Search Music Library");
     // Among the artists its own list of them has.
     assert!(matches!(&app.take_requests()[0], Request::Get { path, .. } if path.starts_with("/api/browse?object_id=A%3AALBUMARTIST%3Atide&")));
@@ -451,6 +451,36 @@ fn news_of_the_services_leaves_an_s1_systems_radio_open() {
     app.event(Event::Notice { kind: "services".into(), zone: String::new() });
     reads(&mut app, &json!([system("Sonos_OLDER", "S1", &[service(12, "Coral Songs", "5", true)])]));
     assert_eq!(list(&app).kind, Kind::Music);
+}
+
+#[test]
+fn the_systems_own_tunein_is_listed_as_its_setting_says() {
+    for (generation, setting, listed) in [
+        ("S1", Some(false), None),
+        ("S1", Some(true), Some("Radio by TuneIn")),
+        ("S2", Some(true), Some("Harbor Radio")),
+        ("S2", Some(false), None),
+        // A backend that doesn't say.
+        ("S1", None, Some("Radio by TuneIn")),
+        ("S2", None, None),
+    ] {
+        let mut system = system("Sonos_OLDER", generation, &[service(9, "Tidewater Music", "8", true)]);
+        if let Some(setting) = setting {
+            system["tunein"] = json!(setting);
+        }
+        let services = json!([system]);
+        let mut state = two_systems();
+        state.households.iter_mut().find(|h| h.id == "Sonos_OLDER").unwrap().generation = generation.into();
+        let mut app = app();
+        app.event(Event::Snapshot(Box::new(state)));
+        app.act(Action::Room("RINCON_OLDER01".into()), Kind::Rooms);
+        app.act(Action::Open(Kind::Music, "Music".into()), Kind::NowMenu);
+        reads(&mut app, &services);
+        let titles = titles(&app);
+        assert!(titles.contains(&"Tidewater Music"), "{titles:?}");
+        let radio = titles.iter().find(|t| t.ends_with("TuneIn") || t.starts_with("Harbor")).copied();
+        assert_eq!(radio, listed, "{generation}, {setting:?}");
+    }
 }
 
 #[test]

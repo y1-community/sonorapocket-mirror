@@ -342,7 +342,7 @@ impl App {
         let awaited = self.local_came_to_nothing();
         if refused {
             // The station is still all there is, and Play asks again.
-            return self.local_unplayed(&Unplayed { title: String::new(), reason: answer.reason, service: answer.service }, false);
+            return self.local_unplayed(&answer.unplayed(String::new(), answer.reason.clone()), false);
         }
         self.local_has_its_song();
         if let Some(local) = self.local.as_mut().filter(|local| local.held) {

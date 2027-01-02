@@ -160,7 +160,8 @@ fn what_was_asked_for_on_a_page_is_done_though_it_was_left() {
     let mut app = super::app();
     info_on(&mut app, &services, song());
     press(&mut app, "Add Song to Sonos Playlist", &services);
-    keys(&mut app, &[Input::Select, Input::Select, Input::PlayPause]);
+    keys(&mut app, &[Input::Select, Input::Select]);
+    press_done(&mut app);
     let sent = post_for(&mut app);
     assert_eq!(sent[0].1, "/api/playlists");
     app.stack.truncate(1);

@@ -120,6 +120,8 @@ pub enum Kind {
     /// A service plays here only with a sign-in of the player's own: its
     /// name, the system it was found on, and the account it is for there.
     LocalNeedsLink { service: String, household: String, sid: i64, account: String },
+    /// A music folder opens only with a login: the page that asks for it.
+    FolderLogin,
     /// What the speakers said when they refused something, over the page
     /// it was asked from, with an OK that puts it away.
     Said(String),
@@ -318,6 +320,7 @@ impl Kind {
                 | Kind::FmTune
                 | Kind::LocalRefused(_)
                 | Kind::LocalNeedsLink { .. }
+                | Kind::FolderLogin
                 | Kind::Doom
                 | Kind::DoomLeave
                 | Kind::Updates
@@ -570,6 +573,8 @@ pub enum Action {
     SceneRemove(String),
     /// End the scene whose rooms have all gone quiet (true), or leave it on.
     SceneQuietEnd(bool),
+    /// Type the login of the music folder that is asked about.
+    FolderLogin,
     /// Info & Options for this item, or for what plays.
     OpenInfo(Option<Box<Item>>),
     InfoDo(InfoAct),
@@ -827,6 +832,7 @@ impl Action {
             | Action::Usage(_)
             | Action::SplitRings
             | Action::AccountSignIn
+            | Action::FolderLogin
             | Action::InvertWheel
             | Action::FrameRate
             | Action::BatteryPercent

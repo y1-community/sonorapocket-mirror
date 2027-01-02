@@ -242,7 +242,8 @@ fn a_song_goes_into_one_of_the_services_own_playlists_or_a_new_one() {
     focus(&mut app, "New Playlist");
     keys(&mut app, &[Input::Select]);
     assert!(matches!(app.top(), Screen::Entry(e) if e.title == "Name this Playlist"));
-    keys(&mut app, &[Input::Select, Input::PlayPause]);
+    keys(&mut app, &[Input::Select]);
+    press_done(&mut app);
     let sent = post_for(&mut app);
     assert_eq!(sent[0].2["title"], "q");
     assert!(sent[0].2.get("playlist").is_none());
@@ -255,8 +256,8 @@ fn a_new_sonos_playlist_is_made_then_the_song_added_and_said_once_in() {
     keys(&mut app, &[Input::Select]);
     serve(&mut app);
     assert_eq!(titles(&app), ["New Playlist", "Dinner Party", "Road Trip"]);
-    keys(&mut app, &[Input::Select]);
-    keys(&mut app, &[Input::Select, Input::PlayPause]);
+    keys(&mut app, &[Input::Select, Input::Select]);
+    press_done(&mut app);
     let made = post_for(&mut app);
     assert_eq!(made[0].1, "/api/playlists");
     assert_eq!(made[0].2["title"], "q");

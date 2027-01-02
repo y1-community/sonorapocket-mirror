@@ -37,13 +37,16 @@ fn searchable(service: &serde_json::Value) -> bool {
     service.get("capabilities").and_then(|v| v.as_i64()).unwrap_or(0) & 1 == 1
 }
 
-/// The services a system lists: those in use, one entry an account, and on S1
-/// TuneIn too, which is built in and needs no account, whether or not anything
-/// from it has been saved.
+/// The services a system lists: those in use, one entry an account, and the
+/// TuneIn it comes with, which needs no account, whether or not anything from
+/// it has been saved. A setting of the system's says whether that one shows.
+/// Where it was never set, S1 lists TuneIn and S2 doesn't.
 pub(super) fn listed(system: &serde_json::Value) -> Vec<&serde_json::Value> {
     let list = |k: &str| system.get(k).and_then(|v| v.as_array()).into_iter().flatten();
     let mut all: Vec<&serde_json::Value> = list("in_use").collect();
-    if system.get("generation").and_then(|v| v.as_str()) == Some("S1") && !all.iter().any(|s| service_id(s) == model::TUNEIN) {
+    let on_s1 = || system.get("generation").and_then(|v| v.as_str()) == Some("S1");
+    let tunein = system.get("tunein").and_then(|v| v.as_bool()).unwrap_or_else(on_s1);
+    if tunein && !all.iter().any(|s| service_id(s) == model::TUNEIN) {
         all.extend(list("available").find(|s| service_id(s) == model::TUNEIN));
     }
     all
