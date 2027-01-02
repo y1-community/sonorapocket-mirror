@@ -69,6 +69,12 @@ fn stencil_path(icon: &str) -> String {
     art_path(icon, RATING_ART)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a rating picture was read through.
+    pub(crate) static STENCILS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The shape in a service's rating picture, a byte a pixel, and where in it
 /// anything is drawn (left, top, across, down). The shape is what is not
 /// clear (a service may tell chosen from not by that alone); in a picture
@@ -76,6 +82,8 @@ fn stencil_path(icon: &str) -> String {
 /// nothing drawn.
 #[allow(clippy::type_complexity)]
 fn stencil_shape(image: &crate::image::Image) -> Option<(Vec<u8>, (usize, usize, usize, usize))> {
+    #[cfg(test)]
+    STENCILS_READ.set(STENCILS_READ.get() + 1);
     let w = image.w as usize;
     let solid = image.rgba.chunks_exact(4).all(|p| p[3] > 250);
     let shape: Vec<u8> = image
@@ -1298,8 +1306,9 @@ pub struct App {
     room_icons: crate::room_icon::Tinted,
     row_glyphs: crate::row_glyph::Tinted,
     stand_ins: stand_in::Tinted,
-    /// The color each rating icon was last cut in, and the least size.
-    rating_colors: HashMap<ImageId, (u32, u8, usize)>,
+    /// What each rating icon was last cut from: its color, and which putting
+    /// of its picture and of the picture of its button's other state.
+    rating_cuts: HashMap<ImageId, (u32, u8, u64, Option<u64>)>,
     offer: offer::Offer,
     usage: usage::Statistics,
 }
@@ -1586,7 +1595,7 @@ impl App {
             room_icons: crate::room_icon::Tinted::default(),
             row_glyphs: crate::row_glyph::Tinted::default(),
             stand_ins: Default::default(),
-            rating_colors: HashMap::new(),
+            rating_cuts: HashMap::new(),
             offer: Default::default(),
             usage: Default::default(),
         };
@@ -2097,11 +2106,11 @@ impl App {
     }
 
     /// The lines of timed words, with a line of music before the singing
-    /// when the singing starts late.
+    /// when the singing starts late. None for a song they can't follow.
     fn timed_lines(&self) -> Option<Vec<(f32, String)>> {
-        let key = self.lyrics_song()?.key();
+        let song = self.lyrics_song().filter(lyrics::Song::followed)?;
         match &self.lyrics {
-            Some((k, Answer::Timed(lines))) if *k == key => {
+            Some((k, Answer::Timed(lines, _))) if *k == song.key() => {
                 let mut lines = lines.clone();
                 if lines.first().is_some_and(|l| l.0 >= LYRICS_LEAD) {
                     lines.insert(0, (0.0, String::new()));
@@ -2127,7 +2136,7 @@ impl App {
             _ => return vec![Entry::waits(t(Key::LyricsLoading))],
         };
         match answer {
-            Answer::Timed(_) => {
+            Answer::Timed(..) if song.followed() => {
                 self.timed_lines()
                     .unwrap_or_default()
                     .into_iter()
@@ -2139,7 +2148,7 @@ impl App {
                     })
                     .collect()
             }
-            Answer::Plain(text) => {
+            Answer::Plain(text) | Answer::Timed(_, text) => {
                 // That these are not timed, and where they came from, is said
                 // in the left column.
                 let mut rows = Vec::new();
@@ -2162,11 +2171,10 @@ impl App {
     /// does: that the words are not timed, when they are not, and where
     /// words of either kind came from.
     pub(crate) fn lyrics_notes(&self) -> (Option<&'static str>, Option<&'static str>) {
-        let song = self.lyrics_song().map(|s| s.key());
-        match &self.lyrics {
-            Some((k, a)) if self.settings.lyrics_agreed && Some(k) == song.as_ref() => match a {
-                Answer::Plain(_) => (Some(self.t(Key::LyricsUntimed)), Some(self.t(Key::LyricsCredit))),
-                Answer::Timed(_) => (None, Some(self.t(Key::LyricsCredit))),
+        match (&self.lyrics, self.lyrics_song()) {
+            (Some((k, a)), Some(song)) if self.settings.lyrics_agreed && *k == song.key() => match a {
+                Answer::Timed(..) if song.followed() => (None, Some(self.t(Key::LyricsCredit))),
+                Answer::Plain(_) | Answer::Timed(..) => (Some(self.t(Key::LyricsUntimed)), Some(self.t(Key::LyricsCredit))),
                 _ => (None, None),
             },
             _ => (None, None),
@@ -2599,7 +2607,9 @@ impl App {
     }
 
     /// Cut the rating buttons' pictures that came, in the style's colors: a
-    /// row's are those of the glyphs drawn here.
+    /// row's are those of the glyphs drawn here. This is looked at in every
+    /// tick, and the pictures are read only where one of them or a color is
+    /// new.
     fn cut_rating_icons(&mut self, ink: crate::color::Color, rest: crate::color::Color, near: crate::color::Color) {
         let ids: Vec<(ImageId, ImageId)> = self
             .rating_buttons()
@@ -2610,17 +2620,20 @@ impl App {
             .map(|(i, other)| (Self::art_id(&stencil_path(i)), Self::art_id(&stencil_path(other))))
             .collect();
         for (id, other) in ids {
-            // A given rating may be a disc with the icon cut out of it: both
-            // are cut to the larger, so neither changes size when pressed.
-            let least = self.images.get(other).and_then(stencil_size).unwrap_or(0);
+            let Some(picture) = self.images.generation(id) else { continue };
+            let twin = self.images.generation(other);
+            let mut least = None;
             for (of, color) in [(GLYPH_OF, ink), (GLYPH_REST, rest), (GLYPH_NEAR, near)] {
-                let key = (color.hex(), (color.a * 255.0) as u8, least);
-                if self.images.contains(id ^ of) && self.rating_colors.get(&(id ^ of)) == Some(&key) {
+                let made_of = (color.hex(), (color.a * 255.0) as u8, picture, twin);
+                if self.rating_cuts.insert(id ^ of, made_of) == Some(made_of) {
                     continue;
                 }
+                // A given rating may be a disc with the icon cut out of it:
+                // both are cut to the larger, so neither changes size when
+                // pressed.
+                let least = *least.get_or_insert_with(|| self.images.get(other).and_then(stencil_size).unwrap_or(0));
                 if let Some(cut) = self.images.get(id).and_then(|image| stencil(image, color, least)) {
                     self.images.insert(id ^ of, cut);
-                    self.rating_colors.insert(id ^ of, key);
                     self.dirty = true;
                 }
             }
@@ -3465,12 +3478,10 @@ impl App {
     pub fn open_wifi(&mut self) {
         if !self.wants_networks() {
             let title = self.t(Key::Wifi).to_owned();
-            self.push(Kind::Wifi, title, None);
             self.wifi_requests.push(wifi::Request::Scan);
-            let scanning = self.wifi.scanning || self.wifi.networks.is_empty();
-            if let Some(Screen::List(list)) = self.stack.last_mut() {
-                list.loading = list.entries.is_empty() && scanning;
-            }
+            self.wifi.scanning = self.wifi.networks.is_empty();
+            self.push(Kind::Wifi, title, None);
+            self.say_wifi_loading();
             self.dirty = true;
         }
     }
@@ -5946,7 +5957,9 @@ impl App {
             // on average half a second past the reading, unless the backend
             // read it as the second ticked over (Sonora's positionNow).
             let part = if t.position_exact { 0.0 } else { 0.5 };
-            self.position = if t.is_playing && !t.position_waiting { base + t.position_age + part } else { base };
+            // A song that comes as several tracks is counted through them.
+            let before = t.song_before.unwrap_or(0.0);
+            self.position = before + if t.is_playing && !t.position_waiting { base + t.position_age + part } else { base };
         }
     }
 
@@ -9844,8 +9857,12 @@ impl App {
             }
             Action::SeekTo(seconds) => {
                 // The line being sung is where the song already is: a
-                // press on it does nothing (CR300).
+                // press on it does nothing (CR300). Nor does one in a song
+                // that can't be moved within, as a station's often can't.
                 if from == Kind::Lyrics {
+                    if !self.controlled().is_some_and(|z| now_lines::seekable(&z.transport)) {
+                        return;
+                    }
                     let lines = self.timed_lines().unwrap_or_default();
                     let sung = self.line_sung(&lines).map(|i| lines[i].0);
                     if sung == Some(seconds) {
@@ -11628,6 +11645,7 @@ fn show_picked(t: &mut Transport, picked: &Picked) {
     t.position_age = 0.0;
     t.position_exact = true;
     t.position_waiting = false;
+    t.song_before = None;
     t.next_title.clear();
     t.next_artist.clear();
 }
